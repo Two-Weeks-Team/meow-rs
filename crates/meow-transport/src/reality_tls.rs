@@ -1183,7 +1183,12 @@ impl ApplicationKeys {
 }
 
 enum AeadCipher {
+    // With reality-ring the library seals and opens through ring; RustCrypto stays the
+    // default-build cipher and the reference the interop tests compare against.
+    #[cfg_attr(feature = "reality-ring", allow(dead_code))]
     Aes128(Box<Aes128Gcm>),
+    #[cfg(feature = "reality-ring")]
+    Ring(Box<ring::aead::LessSafeKey>),
 }
 
 struct RecordKey {
@@ -1199,6 +1204,14 @@ impl RecordKey {
         let mut iv_arr = [0u8; 12];
         iv_arr.copy_from_slice(&iv);
         let cipher = match cipher_suite {
+            #[cfg(feature = "reality-ring")]
+            CipherSuite::Aes128GcmSha256 => {
+                AeadCipher::Ring(Box::new(ring::aead::LessSafeKey::new(
+                    ring::aead::UnboundKey::new(&ring::aead::AES_128_GCM, &key)
+                        .expect("AES-128 key"),
+                )))
+            }
+            #[cfg(not(feature = "reality-ring"))]
             CipherSuite::Aes128GcmSha256 => AeadCipher::Aes128(Box::new(
                 Aes128Gcm::new_from_slice(&key).expect("AES-128 key"),
             )),
@@ -1268,6 +1281,15 @@ impl RecordKey {
             AeadCipher::Aes128(c) => c
                 .encrypt_in_place_detached(Nonce::from_slice(nonce), aad, body)
                 .map_err(|e| TransportError::Tls(format!("TLS AES-128-GCM encrypt: {e}"))),
+            #[cfg(feature = "reality-ring")]
+            AeadCipher::Ring(k) => k
+                .seal_in_place_separate_tag(
+                    ring::aead::Nonce::assume_unique_for_key(*nonce),
+                    ring::aead::Aad::from(aad),
+                    body,
+                )
+                .map(|t| Tag::clone_from_slice(t.as_ref()))
+                .map_err(|_| TransportError::Tls("TLS AES-128-GCM encrypt (ring)".into())),
         }
     }
 
@@ -1282,6 +1304,20 @@ impl RecordKey {
             AeadCipher::Aes128(c) => c
                 .decrypt_in_place_detached(Nonce::from_slice(nonce), aad, body, tag)
                 .map_err(|e| TransportError::Tls(format!("TLS AES-128-GCM decrypt: {e}"))),
+            #[cfg(feature = "reality-ring")]
+            AeadCipher::Ring(k) => {
+                let tag = ring::aead::Tag::try_from(tag.as_slice())
+                    .map_err(|_| TransportError::Tls("TLS AES-128-GCM tag length".into()))?;
+                k.open_in_place_separate_tag(
+                    ring::aead::Nonce::assume_unique_for_key(*nonce),
+                    ring::aead::Aad::from(aad),
+                    tag,
+                    body,
+                    0..,
+                )
+                .map(|_| ())
+                .map_err(|_| TransportError::Tls("TLS AES-128-GCM decrypt (ring)".into()))
+            }
         }
     }
 }
@@ -2247,5 +2283,100 @@ mod tests {
         );
 
         server_task.await.expect("server task must not panic");
+    }
+}
+
+#[cfg(all(test, feature = "reality-ring"))]
+mod reality_ring_interop_tests {
+    use super::*;
+
+    /// The ring record path must be byte-compatible with the RustCrypto path:
+    /// what one seals the other opens, in both directions.
+    #[test]
+    fn ring_and_rustcrypto_records_interoperate() {
+        let key = [0x11u8; 16];
+        let nonce = [0x22u8; 12];
+        let aad = [0x17u8, 0x03, 0x03, 0x00, 0x20];
+        let rc = Aes128Gcm::new_from_slice(&key).unwrap();
+        let rg = ring::aead::LessSafeKey::new(
+            ring::aead::UnboundKey::new(&ring::aead::AES_128_GCM, &key).unwrap(),
+        );
+        let plain = b"interop payload 0123456789abcdef".to_vec();
+
+        let mut a = plain.clone();
+        let tag_rc = rc
+            .encrypt_in_place_detached(Nonce::from_slice(&nonce), &aad, &mut a)
+            .unwrap();
+        let mut b = plain.clone();
+        let tag_rg = rg
+            .seal_in_place_separate_tag(
+                ring::aead::Nonce::assume_unique_for_key(nonce),
+                ring::aead::Aad::from(aad),
+                &mut b,
+            )
+            .unwrap();
+        assert_eq!(a, b, "ciphertext must match");
+        assert_eq!(tag_rc.as_slice(), tag_rg.as_ref(), "tag must match");
+
+        let mut c = a.clone();
+        rc.decrypt_in_place_detached(
+            Nonce::from_slice(&nonce),
+            &aad,
+            &mut c,
+            Tag::from_slice(tag_rg.as_ref()),
+        )
+        .unwrap();
+        assert_eq!(c, plain);
+
+        // Opposite direction: ring opens a record sealed by RustCrypto.
+        let mut d = a.clone();
+        let opened = rg
+            .open_in_place_separate_tag(
+                ring::aead::Nonce::assume_unique_for_key(nonce),
+                ring::aead::Aad::from(aad),
+                ring::aead::Tag::try_from(tag_rc.as_slice()).unwrap(),
+                &mut d,
+                0..,
+            )
+            .unwrap();
+        assert_eq!(opened, plain.as_slice());
+    }
+
+    /// Records sealed by a ring-backed RecordKey open with a RustCrypto key and vice versa,
+    /// through the real RecordKey seal/open path (header AAD, nonce sequence, inner type).
+    #[test]
+    fn record_key_ring_path_matches_rustcrypto_wire_format() {
+        let secret = [0x5au8; 32];
+        let mut ring_sender = RecordKey::new(CipherSuite::Aes128GcmSha256, &secret);
+        assert!(matches!(ring_sender.cipher, AeadCipher::Ring(_)));
+        let key = hkdf_expand_label(&secret, b"key", &[], 16);
+        let mut rc_receiver = RecordKey {
+            cipher: AeadCipher::Aes128(Box::new(Aes128Gcm::new_from_slice(&key).unwrap())),
+            iv: ring_sender.iv,
+            seq: 0,
+        };
+        for payload in [b"one".as_slice(), b"two two".as_slice()] {
+            let record = ring_sender
+                .seal(TLS_RECORD_APPLICATION_DATA, payload)
+                .unwrap();
+            let header: [u8; 5] = record[..5].try_into().unwrap();
+            let (ty, plain) = rc_receiver.open(&header, &record[5..]).unwrap();
+            assert_eq!(ty, TLS_RECORD_APPLICATION_DATA);
+            assert_eq!(plain, payload);
+        }
+        let mut rc_sender = RecordKey {
+            cipher: AeadCipher::Aes128(Box::new(Aes128Gcm::new_from_slice(&key).unwrap())),
+            iv: ring_sender.iv,
+            seq: 0,
+        };
+        let mut ring_receiver = RecordKey::new(CipherSuite::Aes128GcmSha256, &secret);
+        let record = rc_sender
+            .seal(TLS_RECORD_APPLICATION_DATA, b"back")
+            .unwrap();
+        let header: [u8; 5] = record[..5].try_into().unwrap();
+        assert_eq!(
+            ring_receiver.open(&header, &record[5..]).unwrap().1,
+            b"back"
+        );
     }
 }

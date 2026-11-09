@@ -43,6 +43,10 @@ reality = [
     "dep:rand",
     "dep:x25519-dalek",
 ]
+# reality-ring: opt-in faster REALITY record AEAD using ring's AES-128-GCM (NEON/AES-NI
+# paths). Same algorithm and wire bytes as the default RustCrypto path; off by default so
+# existing clients are unchanged. Meant for constrained routers without ARMv8 crypto.
+reality-ring = ["reality", "dep:ring"]
 ws = [
     "dep:tokio-tungstenite",
     "dep:futures-util",
@@ -77,6 +81,7 @@ tracing = { workspace = true }
 tokio = { workspace = true }
 bytes = { workspace = true }
 aes-gcm = { workspace = true }
+ring = { version = "0.17", optional = true }
 hmac = { workspace = true }
 sha2 = { workspace = true }
 

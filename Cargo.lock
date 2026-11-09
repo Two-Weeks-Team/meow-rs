@@ -2690,6 +2690,7 @@ dependencies = [
  "rand 0.9.5",
  "rcgen 0.13.2",
  "regex",
+ "ring",
  "rustls",
  "sha2",
  "thiserror 2.0.21",
