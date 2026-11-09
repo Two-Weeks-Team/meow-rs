@@ -14,6 +14,24 @@ const DEFAULT_MAX_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
 const DEFAULT_KEEP_ALIVE: Duration = Duration::from_secs(10);
 const DATAGRAM_BUFFER_SIZE: usize = 1024 * 1024;
 
+/// Optional low-memory overrides for constrained hosts (e.g. 128 MB routers).
+/// Unset or invalid values keep the defaults above, so existing clients are unchanged.
+/// Values are bytes and are clamped to [64 KiB, default].
+const ENV_STREAM_RECEIVE_WINDOW: &str = "MEOW_HY2_STREAM_RECEIVE_WINDOW";
+const ENV_CONN_RECEIVE_WINDOW: &str = "MEOW_HY2_RECEIVE_WINDOW";
+const ENV_SEND_WINDOW: &str = "MEOW_HY2_SEND_WINDOW";
+const ENV_DATAGRAM_BUFFER: &str = "MEOW_HY2_DATAGRAM_BUFFER";
+const MIN_OVERRIDE: u64 = 64 * 1024;
+
+fn env_override(raw: Option<&str>, default: u64) -> u64 {
+    raw.and_then(|v| v.trim().parse::<u64>().ok())
+        .map_or(default, |v| v.clamp(MIN_OVERRIDE, default))
+}
+
+fn env_bytes(name: &str, default: u64) -> u64 {
+    env_override(std::env::var(name).ok().as_deref(), default)
+}
+
 pub fn build_client_config(config: &Config) -> Result<ClientConfig> {
     let _ = rustls::crypto::ring::default_provider().install_default();
     let pin = parse_sha256_pin(&config.pin_sha256)?;
@@ -55,12 +73,25 @@ pub fn build_client_config(config: &Config) -> Result<ClientConfig> {
             .try_into()
             .map_err(|e| Error::tls(format!("quic idle timeout setup: {e}")))?,
     ));
-    transport.stream_receive_window(VarInt::from_u32(DEFAULT_STREAM_RECEIVE_WINDOW));
-    transport.receive_window(VarInt::from_u32(DEFAULT_CONN_RECEIVE_WINDOW));
+    let stream_rx = env_bytes(
+        ENV_STREAM_RECEIVE_WINDOW,
+        u64::from(DEFAULT_STREAM_RECEIVE_WINDOW),
+    );
+    let conn_rx = env_bytes(
+        ENV_CONN_RECEIVE_WINDOW,
+        u64::from(DEFAULT_CONN_RECEIVE_WINDOW),
+    );
+    let datagram = env_bytes(ENV_DATAGRAM_BUFFER, DATAGRAM_BUFFER_SIZE as u64) as usize;
+    transport.stream_receive_window(VarInt::from_u32(stream_rx as u32));
+    transport.receive_window(VarInt::from_u32(conn_rx as u32));
+    // quinn's default send window (8 x 1.25 MB) is kept unless explicitly lowered.
+    if std::env::var_os(ENV_SEND_WINDOW).is_some() {
+        transport.send_window(env_bytes(ENV_SEND_WINDOW, 10_000_000));
+    }
     transport.max_concurrent_bidi_streams(VarInt::from_u32(1024));
     transport.max_concurrent_uni_streams(VarInt::from_u32(1024));
-    transport.datagram_receive_buffer_size(Some(DATAGRAM_BUFFER_SIZE));
-    transport.datagram_send_buffer_size(DATAGRAM_BUFFER_SIZE);
+    transport.datagram_receive_buffer_size(Some(datagram));
+    transport.datagram_send_buffer_size(datagram);
     client.transport_config(Arc::new(transport));
 
     Ok(client)
@@ -228,5 +259,25 @@ mod tests {
     #[test]
     fn rejects_invalid_sha256_pin() {
         assert!(parse_sha256_pin("abc").is_err());
+    }
+}
+
+#[cfg(test)]
+mod low_memory_override_tests {
+    use super::env_override;
+
+    #[test]
+    fn unset_or_invalid_keeps_default() {
+        assert_eq!(env_override(None, 8_388_608), 8_388_608);
+        assert_eq!(env_override(Some("abc"), 8_388_608), 8_388_608);
+        assert_eq!(env_override(Some(""), 1_048_576), 1_048_576);
+    }
+
+    #[test]
+    fn values_are_clamped_between_64k_and_default() {
+        assert_eq!(env_override(Some("1048576"), 8_388_608), 1_048_576);
+        assert_eq!(env_override(Some("1024"), 8_388_608), 64 * 1024);
+        assert_eq!(env_override(Some("99999999"), 8_388_608), 8_388_608);
+        assert_eq!(env_override(Some(" 524288 "), 1_048_576), 524_288);
     }
 }
