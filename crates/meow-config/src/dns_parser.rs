@@ -30,15 +30,22 @@ pub async fn parse_dns(
         _ => {
             let hosts = build_hosts_trie(raw.hosts.as_ref())?;
             let use_hosts = raw.dns.as_ref().and_then(|d| d.use_hosts).unwrap_or(true);
-            let resolver = Arc::new(Resolver::new(
+            let dns_ipv6 = raw
+                .dns
+                .as_ref()
+                .and_then(|d| d.ipv6)
+                .or(raw.ipv6)
+                .unwrap_or(true);
+            let mut resolver = Resolver::new(
                 vec!["8.8.8.8:53".parse().unwrap()],
                 vec![],
                 DnsMode::Normal,
                 hosts,
                 use_hosts,
-            ));
+            );
+            resolver.set_ipv6(dns_ipv6);
             return Ok(DnsConfig {
-                resolver,
+                resolver: Arc::new(resolver),
                 listen_addr: None,
                 enabled: false,
                 proxy_resolver: None,
@@ -48,6 +55,7 @@ pub async fn parse_dns(
 
     let use_hosts = dns.use_hosts.unwrap_or(true);
     let use_system_hosts = dns.use_system_hosts.unwrap_or(true);
+    let dns_ipv6 = dns.ipv6.or(raw.ipv6).unwrap_or(true);
 
     let main_urls = parse_nameserver_entries(dns.nameserver.as_deref().unwrap_or(&[]))?;
     let fallback_urls = parse_nameserver_entries(dns.fallback.as_deref().unwrap_or(&[]))?;
@@ -92,21 +100,21 @@ pub async fn parse_dns(
         if use_hosts && use_system_hosts {
             merge_system_hosts(&mut proxy_hosts).await;
         }
-        Some(Arc::new(
-            Resolver::new_with_bootstrap_with_proxies(
-                proxy_ns_urls,
-                vec![],
-                default_ns_urls.clone(),
-                DnsMode::Normal,
-                proxy_hosts,
-                use_hosts,
-                None,
-                None,
-                proxy_registry,
-            )
-            .await
-            .map_err(|e| anyhow::anyhow!("proxy-server-nameserver: {e}"))?,
-        ))
+        let mut proxy_res = Resolver::new_with_bootstrap_with_proxies(
+            proxy_ns_urls,
+            vec![],
+            default_ns_urls.clone(),
+            DnsMode::Normal,
+            proxy_hosts,
+            use_hosts,
+            None,
+            None,
+            proxy_registry,
+        )
+        .await
+        .map_err(|e| anyhow::anyhow!("proxy-server-nameserver: {e}"))?;
+        proxy_res.set_ipv6(dns_ipv6);
+        Some(Arc::new(proxy_res))
     };
 
     // Build nameserver-policy if configured.
@@ -157,6 +165,7 @@ pub async fn parse_dns(
     )
     .await
     .map_err(|e| anyhow::anyhow!("{e}"))?;
+    resolver.set_ipv6(dns_ipv6);
 
     // Fake-IP wiring: only when enhanced-mode == fake-ip. Errors here are
     // fatal (Class A per ADR-0002) — a misconfigured fake-IP range would
@@ -1438,5 +1447,33 @@ mod tests {
         // Unknown names are the bootstrap builder's error to raise, not ours.
         let registry = stub_registry(&[("JP", "node.example:443")]);
         assert!(circular_proxy_tags(&entries, &registry).is_empty());
+    }
+
+    #[tokio::test]
+    async fn dns_ipv6_policy_flows_from_yaml_into_resolver() {
+        let base_cfg = "dns:\n  enable: true\n  nameserver:\n    - 127.0.0.1:53\n";
+        let raw_default: RawConfig = serde_yaml::from_str(base_cfg).unwrap();
+        let default_dns = parse_dns(&raw_default, None, None, &HashMap::new(), None)
+            .await
+            .unwrap();
+        assert!(default_dns.resolver.ipv6());
+
+        let raw_disabled: RawConfig = serde_yaml::from_str(
+            "dns:\n  enable: true\n  ipv6: false\n  nameserver:\n    - 127.0.0.1:53\n",
+        )
+        .unwrap();
+        let disabled_dns = parse_dns(&raw_disabled, None, None, &HashMap::new(), None)
+            .await
+            .unwrap();
+        assert!(!disabled_dns.resolver.ipv6());
+
+        let raw_top_level: RawConfig = serde_yaml::from_str(
+            "ipv6: false\ndns:\n  enable: true\n  nameserver:\n    - 127.0.0.1:53\n",
+        )
+        .unwrap();
+        let top_level_dns = parse_dns(&raw_top_level, None, None, &HashMap::new(), None)
+            .await
+            .unwrap();
+        assert!(!top_level_dns.resolver.ipv6());
     }
 }

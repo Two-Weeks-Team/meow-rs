@@ -121,6 +121,12 @@ impl DnsServer {
             .await;
         }
 
+        // Suppress AAAA lookups immediately when IPv6 is disabled in DNS config:
+        // return RFC-compliant NOERROR with ANCOUNT=0 and avoid any upstream AAAA leak.
+        if qtype == 28 && !resolver.ipv6() {
+            return Ok(Self::build_noerror_empty(id, data, flags, question_len));
+        }
+
         // Check hosts trie first. If the domain is present in the hosts table
         // but has no IPs of the queried family, return NOERROR with zero answers
         // rather than NXDOMAIN — clients may retry on NXDOMAIN but not on an
@@ -165,10 +171,12 @@ impl DnsServer {
                 let ttl_secs = ttl.as_secs().clamp(1, u64::from(u32::MAX)) as u32;
                 Self::build_response(id, data, flags, question_len, qtype, addr, ttl_secs)
             }
-            // Fake-IP mode AAAA when only v4 pool is configured: return
-            // NOERROR-empty so clients fall back to IPv4 cleanly. NXDOMAIN
-            // would tell them "no such host" — wrong signal.
-            None if qtype == 28 && resolver.mode() == DnsMode::FakeIp => {
+            // Return NOERROR-empty for AAAA when fake-ip has no v6 pool or when
+            // the host has valid IPv4 addresses (RFC 4074 NODATA). NXDOMAIN would
+            // falsely tell clients "no such host".
+            None if qtype == 28
+                && (resolver.mode() == DnsMode::FakeIp || resolver.has_cached_ipv4(&domain)) =>
+            {
                 Self::build_noerror_empty(id, data, flags, question_len)
             }
             None => Self::build_nxdomain(id, data, flags, question_len),
@@ -211,10 +219,11 @@ impl DnsServer {
                 // answers for faked hosts so an HTTP/3 client cannot read a
                 // real origin IP out of the hint and bypass the fake-IP
                 // routing the tunnel depends on.
-                let strip_hints = resolver.fake_ip_active_for(domain);
+                let strip_v4 = resolver.fake_ip_active_for(domain);
+                let strip_v6 = strip_v4 || !resolver.ipv6();
                 for rec in &l.answers {
-                    if strip_hints {
-                        resp.add_answer(strip_svc_ip_hints(rec));
+                    if strip_v4 || strip_v6 {
+                        resp.add_answer(strip_svc_ip_hints(rec, strip_v4, strip_v6));
                     } else {
                         resp.add_answer(rec.clone());
                     }
@@ -588,20 +597,20 @@ impl BoundDnsServer {
 /// ech, …) are preserved so HTTP/3 and ECH keep working — a deliberate, more
 /// surgical divergence from upstream mihomo, which returns an empty answer.
 /// See ADR-0013 for the dual-stack correctness analysis.
-fn strip_svc_ip_hints(rec: &Record) -> Record {
+fn strip_svc_ip_hints(rec: &Record, strip_v4: bool, strip_v6: bool) -> Record {
     use hickory_proto::rr::rdata::svcb::{Mandatory, SvcParamKey, SvcParamValue, SVCB};
     use hickory_proto::rr::rdata::HTTPS;
     use hickory_proto::rr::RData;
 
-    fn is_hint(k: SvcParamKey) -> bool {
-        matches!(k, SvcParamKey::Ipv4Hint | SvcParamKey::Ipv6Hint)
-    }
+    let should_strip = |k: SvcParamKey| -> bool {
+        (strip_v4 && k == SvcParamKey::Ipv4Hint) || (strip_v6 && k == SvcParamKey::Ipv6Hint)
+    };
 
-    fn strip(svcb: &SVCB) -> SVCB {
+    let strip = |svcb: &SVCB| -> SVCB {
         let mut params = Vec::with_capacity(svcb.svc_params.len());
         for (key, value) in &svcb.svc_params {
             // Drop the address hints themselves.
-            if is_hint(*key) {
+            if should_strip(*key) {
                 continue;
             }
             // RFC 9460 §8: a key listed in `mandatory` that is absent from the
@@ -614,7 +623,7 @@ fn strip_svc_ip_hints(rec: &Record) -> Record {
                 (key, value)
             {
                 let kept: Vec<SvcParamKey> =
-                    keys.iter().copied().filter(|k| !is_hint(*k)).collect();
+                    keys.iter().copied().filter(|k| !should_strip(*k)).collect();
                 if kept.is_empty() {
                     continue;
                 }
@@ -627,7 +636,7 @@ fn strip_svc_ip_hints(rec: &Record) -> Record {
             params.push((*key, value.clone()));
         }
         SVCB::new(svcb.svc_priority, svcb.target_name.clone(), params)
-    }
+    };
 
     let new_rdata = match &rec.data {
         RData::HTTPS(https) => RData::HTTPS(HTTPS(strip(&https.0))),
@@ -705,7 +714,7 @@ mod tests {
         use hickory_proto::rr::rdata::svcb::SvcParamKey;
         use hickory_proto::rr::RData;
 
-        let stripped = strip_svc_ip_hints(&https_record_with_hints());
+        let stripped = strip_svc_ip_hints(&https_record_with_hints(), true, true);
         let RData::HTTPS(https) = &stripped.data else {
             panic!("expected HTTPS rdata");
         };
@@ -763,7 +772,7 @@ mod tests {
             RData::HTTPS(HTTPS(SVCB::new(1, name, params))),
         );
 
-        let RData::HTTPS(https) = &strip_svc_ip_hints(&rec).data else {
+        let RData::HTTPS(https) = &strip_svc_ip_hints(&rec, true, true).data else {
             panic!("expected HTTPS rdata");
         };
         let p = &https.0.svc_params;
@@ -810,7 +819,7 @@ mod tests {
             RData::HTTPS(HTTPS(SVCB::new(1, name, params))),
         );
 
-        let RData::HTTPS(https) = &strip_svc_ip_hints(&rec).data else {
+        let RData::HTTPS(https) = &strip_svc_ip_hints(&rec, true, true).data else {
             panic!("expected HTTPS rdata");
         };
         // An empty mandatory list is itself malformed, so it must be dropped.
@@ -831,7 +840,7 @@ mod tests {
             300,
             RData::A(A::new(93, 184, 216, 34)),
         );
-        let out = strip_svc_ip_hints(&rec);
+        let out = strip_svc_ip_hints(&rec, true, true);
         assert_eq!(out, rec, "non-HTTPS/SVCB records must be unchanged");
     }
 
@@ -1059,5 +1068,197 @@ mod tests {
             "port must be released at abort, got {:?}",
             rebind.err()
         );
+    }
+
+    #[test]
+    fn strip_hints_ipv6_only_preserves_ipv4_hint() {
+        use hickory_proto::rr::rdata::svcb::{
+            Alpn, IpHint, Mandatory, SvcParamKey, SvcParamValue, SVCB,
+        };
+        use hickory_proto::rr::rdata::{A, AAAA, HTTPS};
+        use hickory_proto::rr::{Name, RData};
+        use std::str::FromStr;
+
+        let params = vec![
+            (
+                SvcParamKey::Mandatory,
+                SvcParamValue::Mandatory(Mandatory(vec![
+                    SvcParamKey::Alpn,
+                    SvcParamKey::Ipv4Hint,
+                    SvcParamKey::Ipv6Hint,
+                ])),
+            ),
+            (
+                SvcParamKey::Alpn,
+                SvcParamValue::Alpn(Alpn(vec!["h3".to_string()])),
+            ),
+            (
+                SvcParamKey::Ipv4Hint,
+                SvcParamValue::Ipv4Hint(IpHint(vec![A::new(1, 2, 3, 4)])),
+            ),
+            (
+                SvcParamKey::Ipv6Hint,
+                SvcParamValue::Ipv6Hint(IpHint(vec![AAAA::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, 1)])),
+            ),
+        ];
+        let name = Name::from_str("example.com.").unwrap();
+        let rec = Record::from_rdata(
+            name.clone(),
+            300,
+            RData::HTTPS(HTTPS(SVCB::new(1, name, params))),
+        );
+        let RData::HTTPS(https) = &strip_svc_ip_hints(&rec, false, true).data else {
+            panic!("expected HTTPS rdata");
+        };
+        assert!(https
+            .0
+            .svc_params
+            .iter()
+            .any(|(k, _)| *k == SvcParamKey::Ipv4Hint));
+        assert!(!https
+            .0
+            .svc_params
+            .iter()
+            .any(|(k, _)| *k == SvcParamKey::Ipv6Hint));
+        let mandatory = https
+            .0
+            .svc_params
+            .iter()
+            .find_map(|(k, v)| match (k, v) {
+                (SvcParamKey::Mandatory, SvcParamValue::Mandatory(Mandatory(keys))) => Some(keys),
+                _ => None,
+            })
+            .expect("mandatory must remain");
+        assert_eq!(mandatory, &vec![SvcParamKey::Alpn, SvcParamKey::Ipv4Hint]);
+    }
+
+    #[tokio::test]
+    async fn handle_query_ipv6_disabled_returns_noerror_empty_without_upstream_leak_and_strips_https_v6(
+    ) {
+        use hickory_proto::op::Message;
+        use hickory_proto::rr::rdata::svcb::{Alpn, IpHint, SvcParamKey, SvcParamValue, SVCB};
+        use hickory_proto::rr::rdata::{A, AAAA, HTTPS};
+        use hickory_proto::rr::{Name, RData};
+        use hickory_proto::serialize::binary::{BinDecodable, BinEncodable};
+        use std::str::FromStr;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let upstream = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let upstream_addr = upstream.local_addr().unwrap();
+        let aaaa_hits = Arc::new(AtomicUsize::new(0));
+        let aaaa_hits_srv = Arc::clone(&aaaa_hits);
+        let srv = tokio::spawn(async move {
+            let mut buf = [0u8; 1024];
+            for _ in 0..4 {
+                let Ok(Ok((len, peer))) =
+                    tokio::time::timeout(std::time::Duration::from_millis(300), upstream.recv_from(&mut buf))
+                        .await
+                else {
+                    break;
+                };
+                let req = Message::from_bytes(&buf[..len]).unwrap();
+                let mut resp = Message::new(req.metadata.id, MessageType::Response, OpCode::Query);
+                resp.add_queries(req.queries.clone());
+                let qtype = req.queries[0].query_type;
+                if qtype == RecordType::AAAA {
+                    aaaa_hits_srv.fetch_add(1, Ordering::Relaxed);
+                } else if qtype == RecordType::A {
+                    resp.add_answer(Record::from_rdata(
+                        req.queries[0].name.clone(),
+                        60,
+                        RData::A(A::new(93, 184, 216, 34)),
+                    ));
+                } else if qtype == RecordType::HTTPS {
+                    let params = vec![
+                        (
+                            SvcParamKey::Alpn,
+                            SvcParamValue::Alpn(Alpn(vec!["h3".to_string()])),
+                        ),
+                        (
+                            SvcParamKey::Ipv4Hint,
+                            SvcParamValue::Ipv4Hint(IpHint(vec![A::new(93, 184, 216, 34)])),
+                        ),
+                        (
+                            SvcParamKey::Ipv6Hint,
+                            SvcParamValue::Ipv6Hint(IpHint(vec![AAAA::new(
+                                0x2606, 0x2800, 0x220, 0x1, 0x248, 0x1893, 0x25c8, 0x1946,
+                            )])),
+                        ),
+                    ];
+                    let name = Name::from_str("example.com.").unwrap();
+                    resp.add_answer(Record::from_rdata(
+                        name.clone(),
+                        60,
+                        RData::HTTPS(HTTPS(SVCB::new(1, name, params))),
+                    ));
+                }
+                upstream
+                    .send_to(&resp.to_bytes().unwrap(), peer)
+                    .await
+                    .unwrap();
+            }
+        });
+
+        let resolver = crate::resolver::Resolver::new(
+            vec![upstream_addr],
+            Vec::new(),
+            DnsMode::Normal,
+            meow_trie::DomainTrie::new(),
+            false,
+        )
+        .with_ipv6(false);
+
+        // AAAA must answer NOERROR with ANCOUNT=0 without ever hitting upstream.
+        let aaaa_resp = DnsServer::handle_query(&sample_query(10, 28), &resolver)
+            .await
+            .unwrap();
+        assert_eq!(aaaa_resp[3] & 0x0f, 0, "RCODE must be NOERROR");
+        assert_eq!(&aaaa_resp[6..8], &[0, 0], "ANCOUNT must be 0");
+        assert_eq!(aaaa_hits.load(Ordering::Relaxed), 0);
+
+        // HTTPS must strip ipv6hint while retaining alpn and ipv4hint.
+        let https_resp = DnsServer::handle_query(&sample_query(11, 65), &resolver)
+            .await
+            .unwrap();
+        let parsed = Message::from_bytes(&https_resp).unwrap();
+        assert_eq!(parsed.metadata.response_code, ResponseCode::NoError);
+        let RData::HTTPS(https) = &parsed.answers[0].data else {
+            panic!("expected HTTPS record");
+        };
+        assert!(https
+            .0
+            .svc_params
+            .iter()
+            .any(|(k, _)| *k == SvcParamKey::Alpn));
+        assert!(https
+            .0
+            .svc_params
+            .iter()
+            .any(|(k, _)| *k == SvcParamKey::Ipv4Hint));
+        assert!(!https
+            .0
+            .svc_params
+            .iter()
+            .any(|(k, _)| *k == SvcParamKey::Ipv6Hint));
+
+        // Dual-stack (ipv6=true) on IPv4-only domain returns NOERROR empty (not NXDOMAIN) for AAAA.
+        let resolver_dual = crate::resolver::Resolver::new(
+            vec![upstream_addr],
+            Vec::new(),
+            DnsMode::Normal,
+            meow_trie::DomainTrie::new(),
+            false,
+        );
+        let a_resp = DnsServer::handle_query(&sample_query(12, 1), &resolver_dual)
+            .await
+            .unwrap();
+        assert_eq!(&a_resp[6..8], &[0, 1]);
+        let v4_only_aaaa = DnsServer::handle_query(&sample_query(13, 28), &resolver_dual)
+            .await
+            .unwrap();
+        assert_eq!(v4_only_aaaa[3] & 0x0f, 0, "IPv4-only domain AAAA must be NOERROR");
+        assert_eq!(&v4_only_aaaa[6..8], &[0, 0], "ANCOUNT must be 0");
+
+        srv.await.unwrap();
     }
 }

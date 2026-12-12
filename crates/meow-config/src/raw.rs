@@ -284,6 +284,7 @@ pub struct RawListener {
 #[serde(rename_all = "kebab-case")]
 pub struct RawDns {
     pub enable: Option<bool>,
+    pub ipv6: Option<bool>,
     pub listen: Option<String>,
     pub enhanced_mode: Option<String>,
     pub fake_ip_range: Option<String>,

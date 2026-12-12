@@ -192,6 +192,8 @@ pub struct Resolver {
     /// TTL stamped on synthesised A/AAAA responses. Short by design so
     /// clients re-query rather than caching a fake IP after pool eviction.
     fakeip_ttl: Duration,
+    /// Whether IPv6 (`AAAA`) lookups and answers are enabled.
+    ipv6: bool,
 }
 
 enum HostsLookup<'a> {
@@ -356,10 +358,10 @@ fn authority_label(addr: &HostOrIp, port: u16, default_port: u16) -> String {
     }
 }
 
-async fn query_pool(clients: &[Arc<DnsClient>], host: &str) -> Option<PoolLookupResult> {
+async fn query_pool(clients: &[Arc<DnsClient>], host: &str, ipv6: bool) -> Option<PoolLookupResult> {
     match clients.len() {
         0 => None,
-        1 => match clients[0].lookup_ip(host).await {
+        1 => match clients[0].lookup_ip_with_ipv6(host, ipv6).await {
             Ok((ips, ttl)) if !ips.is_empty() => Some(PoolLookupResult {
                 ips,
                 ttl: clamp_ttl(ttl),
@@ -371,8 +373,8 @@ async fn query_pool(clients: &[Arc<DnsClient>], host: &str) -> Option<PoolLookup
             // Common case: borrow `host` instead of String-cloning it per
             // future, and stack-pin the two futures instead of going through
             // Vec<Pin<Box<…>>>.
-            let f1 = clients[0].lookup_ip(host);
-            let f2 = clients[1].lookup_ip(host);
+            let f1 = clients[0].lookup_ip_with_ipv6(host, ipv6);
+            let f2 = clients[1].lookup_ip_with_ipv6(host, ipv6);
             tokio::pin!(f1);
             tokio::pin!(f2);
             tokio::select! {
@@ -420,7 +422,10 @@ async fn query_pool(clients: &[Arc<DnsClient>], host: &str) -> Option<PoolLookup
                 .enumerate()
                 .map(|(idx, c)| {
                     Box::pin(async move {
-                        let (ips, ttl) = c.lookup_ip(host).await.map_err(|_| LookupFailed)?;
+                        let (ips, ttl) = c
+                            .lookup_ip_with_ipv6(host, ipv6)
+                            .await
+                            .map_err(|_| LookupFailed)?;
                         if ips.is_empty() {
                             return Err(LookupFailed);
                         }
@@ -524,7 +529,36 @@ impl Resolver {
             fakeip_v6: None,
             fakeip_skipper: None,
             fakeip_ttl: DEFAULT_FAKE_IP_TTL,
+            ipv6: true,
         }
+    }
+
+    pub fn set_ipv6(&mut self, ipv6: bool) {
+        self.ipv6 = ipv6;
+    }
+
+    pub fn with_ipv6(mut self, ipv6: bool) -> Self {
+        self.ipv6 = ipv6;
+        self
+    }
+
+    pub fn ipv6(&self) -> bool {
+        self.ipv6
+    }
+
+    pub(crate) fn has_cached_ipv4(&self, host: &str) -> bool {
+        let lookup_host = if self.use_hosts {
+            match self.lookup_hosts_entry(host) {
+                Some(HostsLookup::Addresses(ips)) => return ips.iter().any(IpAddr::is_ipv4),
+                Some(HostsLookup::Alias(alias)) => alias,
+                None => host,
+            }
+        } else {
+            host
+        };
+        self.cache
+            .get(lookup_host)
+            .is_some_and(|ips| ips.iter().any(IpAddr::is_ipv4))
     }
 
     /// Build one UDP `DnsClient` per address. Used by the simple `new()`
@@ -692,7 +726,7 @@ impl Resolver {
             // Resolve sequentially — fail-fast on first failure.
             let mut map = HashMap::new();
             for host in &hostnames_needing_bootstrap {
-                match query_pool(&bootstrap_clients, host).await {
+                match query_pool(&bootstrap_clients, host, true).await {
                     Some(result) if !result.ips.is_empty() => {
                         map.insert(host.clone(), result.ips[0]);
                     }
@@ -741,6 +775,7 @@ impl Resolver {
             fakeip_v6: None,
             fakeip_skipper: None,
             fakeip_ttl: DEFAULT_FAKE_IP_TTL,
+            ipv6: true,
         })
     }
 
@@ -825,11 +860,22 @@ impl Resolver {
         Arc::new(client)
     }
 
+    fn filter_family(&self, mut ips: Vec<IpAddr>) -> Option<Vec<IpAddr>> {
+        if !self.ipv6 {
+            ips.retain(IpAddr::is_ipv4);
+        }
+        if ips.is_empty() {
+            None
+        } else {
+            Some(ips)
+        }
+    }
+
     pub async fn resolve_ips(&self, host: &str) -> Option<Vec<IpAddr>> {
         let lookup_host = if self.use_hosts {
             match self.lookup_hosts_entry(host) {
                 Some(HostsLookup::Addresses(ips)) if !ips.is_empty() => {
-                    return Some(ips.clone());
+                    return self.filter_family(ips.clone());
                 }
                 Some(HostsLookup::Alias(alias)) => alias,
                 _ => host,
@@ -839,10 +885,11 @@ impl Resolver {
         };
         if let Some(ips) = self.cache.get(lookup_host) {
             if !ips.is_empty() {
-                return Some(ips.to_vec());
+                return self.filter_family(ips.to_vec());
             }
         }
-        self.lookup_actual_all(lookup_host).await
+        let ips = self.lookup_actual_all(lookup_host).await?;
+        self.filter_family(ips)
     }
 
     /// [`Self::resolve_ips`] restricted to answers this resolver already
@@ -859,7 +906,7 @@ impl Resolver {
         let lookup_host = if self.use_hosts {
             match self.lookup_hosts_entry(host) {
                 Some(HostsLookup::Addresses(ips)) if !ips.is_empty() => {
-                    return Some(ips.clone());
+                    return self.filter_family(ips.clone());
                 }
                 Some(HostsLookup::Alias(alias)) => alias,
                 _ => host,
@@ -871,7 +918,7 @@ impl Resolver {
         if ips.is_empty() {
             return None;
         }
-        Some(ips.to_vec())
+        self.filter_family(ips.to_vec())
     }
 
     pub async fn resolve_ip(&self, host: &str) -> Option<IpAddr> {
@@ -928,6 +975,9 @@ impl Resolver {
 
     /// AAAA counterpart of [`Self::lookup_ipv4_with_ttl`] — same TTL contract.
     pub async fn lookup_ipv6_with_ttl(&self, host: &str) -> Option<(IpAddr, Duration)> {
+        if !self.ipv6 {
+            return None;
+        }
         let lookup_host = if self.use_hosts {
             match self.lookup_hosts_entry(host) {
                 Some(HostsLookup::Addresses(ips)) => {
@@ -1048,7 +1098,7 @@ impl Resolver {
         // Failure must not leak this query to global/fallback nameservers.
         if let Some(policy) = &self.policy {
             if let Some(entry) = policy.lookup(host) {
-                let result = query_pool(&entry.nameservers, host).await?;
+                let result = query_pool(&entry.nameservers, host, self.ipv6).await?;
                 self.cache
                     .put_with_source(host, &result.ips, result.ttl, Some(&result.source));
                 return Some(result.ips);
@@ -1063,7 +1113,7 @@ impl Resolver {
         }
 
         // Global nameservers (parallel, first-response wins).
-        if let Some(result) = query_pool(&self.main, host).await {
+        if let Some(result) = query_pool(&self.main, host, self.ipv6).await {
             if let Some(ff) = &self.fallback_filter {
                 if ff.ip_gated(&result.ips) {
                     return self.try_fallback(host).await;
@@ -1108,7 +1158,7 @@ impl Resolver {
 
     async fn try_fallback(&self, host: &str) -> Option<Vec<IpAddr>> {
         let fallback = self.fallback.as_deref()?;
-        if let Some(result) = query_pool(fallback, host).await {
+        if let Some(result) = query_pool(fallback, host, self.ipv6).await {
             self.cache
                 .put_with_source(host, &result.ips, result.ttl, Some(&result.source));
             return Some(result.ips);
