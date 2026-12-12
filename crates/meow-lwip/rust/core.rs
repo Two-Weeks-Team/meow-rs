@@ -140,15 +140,35 @@ pub(crate) struct OutputCtx {
 /// the one-live-stack consumer contract.
 pub(crate) static mut OUTPUT_PTR: usize = 0;
 
+unsafe fn copy_pbuf(p: *const pbuf) -> Option<Vec<u8>> {
+    if p.is_null() {
+        return None;
+    }
+    let tot_len = std::ptr::read_unaligned(p).tot_len;
+    if tot_len == 0 {
+        return Some(Vec::new());
+    }
+    let mut buf = Vec::with_capacity(tot_len as usize);
+    let copied = pbuf_copy_partial(p, buf.as_mut_ptr() as *mut raw::c_void, tot_len, 0);
+    if copied != tot_len {
+        warn!(
+            "lwip pbuf_copy_partial short copy: expected {}, got {}",
+            tot_len, copied
+        );
+        return None;
+    }
+    buf.set_len(copied as usize);
+    Some(buf)
+}
+
 fn output(p: *mut pbuf) -> err_t {
     unsafe {
         if OUTPUT_PTR == 0 {
             return err_enum_t_ERR_ABRT as err_t;
         }
-        let pbuflen = std::ptr::read_unaligned(p).tot_len;
-        let mut buf = Vec::with_capacity(pbuflen as usize);
-        pbuf_copy_partial(p, buf.as_mut_ptr() as *mut _, pbuflen, 0);
-        buf.set_len(pbuflen as usize);
+        let Some(buf) = copy_pbuf(p) else {
+            return err_enum_t_ERR_BUF as err_t;
+        };
         let ctx = &*(OUTPUT_PTR as *const OutputCtx);
         // Egress saturation drops the frame (IP is allowed to; TCP
         // retransmits) — blocking here would wedge the whole core.
@@ -194,10 +214,10 @@ pub unsafe extern "C" fn tcp_recv_cb(
         return err_enum_t_ERR_OK as err_t;
     }
 
-    let pbuflen = std::ptr::read_unaligned(p).tot_len;
-    let mut buf = Vec::with_capacity(pbuflen as usize);
-    pbuf_copy_partial(p, buf.as_mut_ptr() as _, pbuflen, 0);
-    buf.set_len(pbuflen as usize);
+    let Some(buf) = copy_pbuf(p) else {
+        pbuf_free(p);
+        return err_enum_t_ERR_OK as err_t;
+    };
 
     if !buf.is_empty() {
         if let Some(tx) = ctx.read_tx.as_ref() {
@@ -324,20 +344,28 @@ pub unsafe extern "C" fn udp_recv_cb(
     dst_addr: *const ip_addr_t,
     dst_port: u16_t,
 ) {
+    if p.is_null() {
+        return;
+    }
     if arg.is_null() {
         warn!("udp socket has been closed");
+        pbuf_free(p);
+        return;
+    }
+    if addr.is_null() || dst_addr.is_null() {
+        warn!("udp recv callback received null endpoint address");
+        pbuf_free(p);
         return;
     }
     let tx = &*(arg as *const Sender<super::udp::UdpPkt>);
     let src_addr = util::to_socket_addr(&*addr, port);
     let dst_addr = util::to_socket_addr(&*dst_addr, dst_port);
-    let tot_len = std::ptr::read_unaligned(p).tot_len;
-    let mut buf = Vec::with_capacity(tot_len as usize);
-    pbuf_copy_partial(p, buf.as_mut_ptr() as *mut _, tot_len, 0);
-    buf.set_len(tot_len as usize);
+    let buf = copy_pbuf(p);
     pbuf_free(p);
-    // Inbound UDP saturation drops the datagram, as before.
-    let _ = tx.try_send((buf, src_addr, dst_addr));
+    if let Some(buf) = buf {
+        // Inbound UDP saturation drops the datagram, as before.
+        let _ = tx.try_send((buf, src_addr, dst_addr));
+    }
 }
 
 unsafe fn apply_pcb_opts(pcb: *mut tcp_pcb) {
@@ -750,12 +778,23 @@ impl LwipCore {
                     if self.udp_pcb == 0 {
                         continue;
                     }
+                    let Ok(len) = u16_t::try_from(pkt.data.len()) else {
+                        warn!(
+                            "udp outbound datagram exceeds u16 length: {}",
+                            pkt.data.len()
+                        );
+                        continue;
+                    };
                     unsafe {
                         let pbuf = pbuf_alloc_reference(
                             pkt.data.as_ptr() as *mut _,
-                            pkt.data.len() as _,
+                            len,
                             pbuf_type_PBUF_REF,
                         );
+                        if pbuf.is_null() {
+                            warn!("pbuf_alloc_reference returned null for {} bytes", len);
+                            continue;
+                        }
                         let src_ip = util::to_ip_addr_t(pkt.src.ip());
                         let dst_ip = util::to_ip_addr_t(pkt.dst.ip());
                         let err = udp_sendto(
@@ -865,5 +904,42 @@ fn flush_output(pcb: usize) {
     if err != err_enum_t_ERR_OK as err_t {
         // Best-effort: a failed tcp_output is retried by lwIP's own timers.
         trace!("netstack tcp_output error {}", err);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    unsafe fn fake_pbuf(data: &mut [u8], next: *mut pbuf, tot_len: u16_t) -> pbuf {
+        let mut p: pbuf = std::mem::zeroed();
+        p.next = next;
+        p.payload = data.as_mut_ptr() as *mut raw::c_void;
+        p.len = data.len() as u16_t;
+        p.tot_len = tot_len;
+        p
+    }
+
+    #[test]
+    fn copy_pbuf_validates_null_empty_chains_and_truncation() {
+        unsafe {
+            assert!(copy_pbuf(std::ptr::null()).is_none());
+
+            let mut empty = [];
+            let p_empty = fake_pbuf(&mut empty, std::ptr::null_mut(), 0);
+            assert_eq!(copy_pbuf(&p_empty), Some(Vec::new()));
+
+            let mut second = *b"world";
+            let mut p2 = fake_pbuf(&mut second, std::ptr::null_mut(), 5);
+            let mut first = *b"hello-";
+            let p1 = fake_pbuf(&mut first, &mut p2 as *mut pbuf, 11);
+            assert_eq!(copy_pbuf(&p1), Some(b"hello-world".to_vec()));
+
+            // Corrupted chain where tot_len exceeds available bytes across pbuf nodes
+            // must return None instead of exposing uninitialized Vec capacity.
+            let mut partial = *b"abc";
+            let p_corrupt = fake_pbuf(&mut partial, std::ptr::null_mut(), 16);
+            assert!(copy_pbuf(&p_corrupt).is_none());
+        }
     }
 }
