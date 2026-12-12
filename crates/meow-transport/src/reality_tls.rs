@@ -270,12 +270,7 @@ async fn reality_handshake(
                     ));
                 }
                 server_finished = msg.raw;
-                verify_finished(
-                    cipher.hash_alg(),
-                    &hs.server_secret,
-                    &transcript,
-                    &msg.body,
-                )?;
+                verify_finished(cipher.hash_alg(), &hs.server_secret, &transcript, &msg.body)?;
                 break;
             }
             HS_NEW_SESSION_TICKET => {
@@ -1273,14 +1268,14 @@ impl HashAlg {
     fn hmac(self, key: &[u8], data: &[u8]) -> Vec<u8> {
         match self {
             Self::Sha256 => {
-                let mut h = <HmacSha256 as Mac>::new_from_slice(key)
-                    .expect("HMAC accepts any key length");
+                let mut h =
+                    <HmacSha256 as Mac>::new_from_slice(key).expect("HMAC accepts any key length");
                 h.update(data);
                 h.finalize().into_bytes().to_vec()
             }
             Self::Sha384 => {
-                let mut h = <HmacSha384 as Mac>::new_from_slice(key)
-                    .expect("HMAC accepts any key length");
+                let mut h =
+                    <HmacSha384 as Mac>::new_from_slice(key).expect("HMAC accepts any key length");
                 h.update(data);
                 h.finalize().into_bytes().to_vec()
             }
@@ -1339,8 +1334,10 @@ impl HandshakeKeys {
         let derived = derive_secret(hash, &early_secret, b"derived", &empty_hash);
         let handshake_secret = hkdf_extract(hash, &derived, shared_secret);
         let transcript_hash = hash.digest(transcript);
-        let client_secret = derive_secret(hash, &handshake_secret, b"c hs traffic", &transcript_hash);
-        let server_secret = derive_secret(hash, &handshake_secret, b"s hs traffic", &transcript_hash);
+        let client_secret =
+            derive_secret(hash, &handshake_secret, b"c hs traffic", &transcript_hash);
+        let server_secret =
+            derive_secret(hash, &handshake_secret, b"s hs traffic", &transcript_hash);
         let derived = derive_secret(hash, &handshake_secret, b"derived", &empty_hash);
         let master_secret = hkdf_extract(hash, &derived, &zero);
         Self {
@@ -1503,9 +1500,7 @@ impl RecordKey {
             AeadCipher::ChaCha20(c) => c
                 .encrypt_in_place_detached(chacha20poly1305::Nonce::from_slice(nonce), aad, body)
                 .map(|t| Tag::clone_from_slice(t.as_slice()))
-                .map_err(|e| {
-                    TransportError::Tls(format!("TLS ChaCha20-Poly1305 encrypt: {e}"))
-                }),
+                .map_err(|e| TransportError::Tls(format!("TLS ChaCha20-Poly1305 encrypt: {e}"))),
             #[cfg(feature = "reality-ring")]
             AeadCipher::Ring(k) => k
                 .seal_in_place_separate_tag(
@@ -1539,9 +1534,7 @@ impl RecordKey {
                     body,
                     chacha20poly1305::Tag::from_slice(tag.as_slice()),
                 )
-                .map_err(|e| {
-                    TransportError::Tls(format!("TLS ChaCha20-Poly1305 decrypt: {e}"))
-                }),
+                .map_err(|e| TransportError::Tls(format!("TLS ChaCha20-Poly1305 decrypt: {e}"))),
             #[cfg(feature = "reality-ring")]
             AeadCipher::Ring(k) => {
                 let tag = ring::aead::Tag::try_from(tag.as_slice())
@@ -1560,12 +1553,7 @@ impl RecordKey {
     }
 }
 
-fn verify_finished(
-    hash: HashAlg,
-    secret: &[u8],
-    transcript: &[u8],
-    received: &[u8],
-) -> Result<()> {
+fn verify_finished(hash: HashAlg, secret: &[u8], transcript: &[u8], received: &[u8]) -> Result<()> {
     let expected = finished_verify_data(hash, secret, transcript);
     if bool::from(expected.as_slice().ct_eq(received)) {
         Ok(())
@@ -2605,7 +2593,11 @@ mod tests {
         )
         .expect("chrome client hello");
 
-        assert_eq!(hello.len(), 512, "ClientHello should be padded to 512 bytes");
+        assert_eq!(
+            hello.len(),
+            512,
+            "ClientHello should be padded to 512 bytes"
+        );
         let (ciphers, exts) = parse_client_hello_summary(&hello);
         assert!(is_grease_value(ciphers[0]), "leading cipher must be GREASE");
         assert!(ciphers.contains(&TLS_AES_128_GCM_SHA256));
@@ -2710,11 +2702,10 @@ mod tests {
 
         let mut flipped = valid_sig.clone();
         flipped[0] ^= 0x01;
-        assert!(verify_reality_certificate(
-            &build_test_ed25519_cert(&pubkey, &flipped),
-            &auth_key
-        )
-        .is_err());
+        assert!(
+            verify_reality_certificate(&build_test_ed25519_cert(&pubkey, &flipped), &auth_key)
+                .is_err()
+        );
 
         let short_sig = &valid_sig[..63];
         assert!(verify_reality_certificate(
@@ -2812,11 +2803,8 @@ mod tests {
                 let server_eph_pub = x25519_public_from_private(&server_eph_priv);
                 let shared_secret = x25519(&server_eph_priv, &client_pub).unwrap();
 
-                let sh = build_fake_server_hello_with_cipher(
-                    &session_id,
-                    &server_eph_pub,
-                    suite_id,
-                );
+                let sh =
+                    build_fake_server_hello_with_cipher(&session_id, &server_eph_pub, suite_id);
                 server_io
                     .write_all(&wrap_plain_record(TLS_RECORD_HANDSHAKE, &sh).unwrap())
                     .await
@@ -2846,7 +2834,8 @@ mod tests {
                 transcript.extend_from_slice(&ee);
                 transcript.extend_from_slice(&cert);
                 transcript.extend_from_slice(&cv);
-                let fin_data = finished_verify_data(suite.hash_alg(), &hs.server_secret, &transcript);
+                let fin_data =
+                    finished_verify_data(suite.hash_alg(), &hs.server_secret, &transcript);
                 let fin = handshake_message(HS_FINISHED, fin_data).raw;
                 transcript.extend_from_slice(&fin);
 

@@ -1150,9 +1150,11 @@ mod tests {
         let srv = tokio::spawn(async move {
             let mut buf = [0u8; 1024];
             for _ in 0..4 {
-                let Ok(Ok((len, peer))) =
-                    tokio::time::timeout(std::time::Duration::from_millis(300), upstream.recv_from(&mut buf))
-                        .await
+                let Ok(Ok((len, peer))) = tokio::time::timeout(
+                    std::time::Duration::from_millis(300),
+                    upstream.recv_from(&mut buf),
+                )
+                .await
                 else {
                     break;
                 };
@@ -1256,7 +1258,11 @@ mod tests {
         let v4_only_aaaa = DnsServer::handle_query(&sample_query(13, 28), &resolver_dual)
             .await
             .unwrap();
-        assert_eq!(v4_only_aaaa[3] & 0x0f, 0, "IPv4-only domain AAAA must be NOERROR");
+        assert_eq!(
+            v4_only_aaaa[3] & 0x0f,
+            0,
+            "IPv4-only domain AAAA must be NOERROR"
+        );
         assert_eq!(&v4_only_aaaa[6..8], &[0, 0], "ANCOUNT must be 0");
 
         srv.await.unwrap();
