@@ -10,8 +10,11 @@ use aes_gcm::{
     aead::{AeadInPlace, KeyInit},
     Aes128Gcm, Aes256Gcm, Nonce, Tag,
 };
+use chacha20poly1305::ChaCha20Poly1305;
 use hmac::{Hmac, Mac};
-use sha2::{Digest, Sha256, Sha512};
+use rand::{seq::SliceRandom, Rng};
+use sha2::{Digest, Sha256, Sha384, Sha512};
+use subtle::ConstantTimeEq;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 
 use crate::{
@@ -20,6 +23,7 @@ use crate::{
 };
 
 type HmacSha256 = Hmac<Sha256>;
+type HmacSha384 = Hmac<Sha384>;
 type HmacSha512 = Hmac<Sha512>;
 
 const TLS_RECORD_HANDSHAKE: u8 = 22;
@@ -36,8 +40,41 @@ const HS_CERTIFICATE_VERIFY: u8 = 15;
 const HS_FINISHED: u8 = 20;
 
 const TLS_AES_128_GCM_SHA256: u16 = 0x1301;
+const TLS_AES_256_GCM_SHA384: u16 = 0x1302;
+const TLS_CHACHA20_POLY1305_SHA256: u16 = 0x1303;
 
 const GROUP_X25519: u16 = 0x001d;
+
+const GREASE_VALUES: [u16; 16] = [
+    0x0a0a, 0x1a1a, 0x2a2a, 0x3a3a, 0x4a4a, 0x5a5a, 0x6a6a, 0x7a7a, 0x8a8a, 0x9a9a, 0xaaaa, 0xbaba,
+    0xcaca, 0xdada, 0xeaea, 0xfafa,
+];
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ClientHelloProfile {
+    Chrome,
+}
+
+impl ClientHelloProfile {
+    fn from_fingerprint(fingerprint: Option<&str>) -> Self {
+        match fingerprint
+            .map(str::trim)
+            .map(str::to_ascii_lowercase)
+            .as_deref()
+        {
+            None | Some("") | Some("chrome") | Some("edge") | Some("randomized")
+            | Some("random") => Self::Chrome,
+            Some(other) if other.starts_with("chrome") => Self::Chrome,
+            Some(other) => {
+                tracing::debug!(
+                    fingerprint = other,
+                    "Reality TLS using Chrome-aligned ClientHello profile"
+                );
+                Self::Chrome
+            }
+        }
+    }
+}
 
 // ─── Pre-authentication server-flight bounds (issue #430) ─────────────────
 //
@@ -86,6 +123,7 @@ const REALITY_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 pub(crate) struct RealityTlsLayer {
     server_name: String,
     alpn: Vec<String>,
+    profile: ClientHelloProfile,
     reality: RealityConfig,
 }
 
@@ -119,6 +157,7 @@ impl RealityTlsLayer {
         Ok(Self {
             server_name,
             alpn: config.alpn.clone(),
+            profile: ClientHelloProfile::from_fingerprint(config.fingerprint.as_deref()),
             reality,
         })
     }
@@ -129,7 +168,13 @@ impl Transport for RealityTlsLayer {
     async fn connect(&self, inner: Box<dyn Stream>) -> Result<Box<dyn Stream>> {
         let state = tokio::time::timeout(
             REALITY_HANDSHAKE_TIMEOUT,
-            reality_handshake(inner, &self.server_name, &self.alpn, &self.reality),
+            reality_handshake(
+                inner,
+                &self.server_name,
+                &self.alpn,
+                self.profile,
+                &self.reality,
+            ),
         )
         .await
         .map_err(|_| {
@@ -151,6 +196,7 @@ async fn reality_handshake(
     mut inner: Box<dyn Stream>,
     server_name: &str,
     alpn: &[String],
+    profile: ClientHelloProfile,
     reality: &RealityConfig,
 ) -> Result<RealityConnected> {
     let mut client_private = rand::random::<[u8; 32]>();
@@ -162,6 +208,7 @@ async fn reality_handshake(
     let (client_hello, reality_auth_key) = build_reality_client_hello(
         server_name,
         alpn,
+        profile,
         &client_random,
         &client_public,
         &auth_key,
@@ -201,10 +248,14 @@ async fn reality_handshake(
     let server_finished;
 
     loop {
-        fill_decrypted_handshake(&mut inner, &mut server_hs, &mut handshake_buf).await?;
-        let msg = pop_handshake_message(&mut handshake_buf).ok_or_else(|| {
-            TransportError::Tls("Reality TLS: decrypted empty handshake record".into())
-        })?;
+        let msg = if let Some(msg) = pop_handshake_message(&mut handshake_buf) {
+            msg
+        } else {
+            fill_decrypted_handshake(&mut inner, &mut server_hs, &mut handshake_buf).await?;
+            pop_handshake_message(&mut handshake_buf).ok_or_else(|| {
+                TransportError::Tls("Reality TLS: decrypted empty handshake record".into())
+            })?
+        };
         match msg.typ {
             HS_ENCRYPTED_EXTENSIONS | HS_CERTIFICATE | HS_CERTIFICATE_VERIFY => {
                 flight.admit(&mut transcript, &msg)?;
@@ -219,7 +270,12 @@ async fn reality_handshake(
                     ));
                 }
                 server_finished = msg.raw;
-                verify_finished(&hs.server_secret, &transcript, &msg.body)?;
+                verify_finished(
+                    cipher.hash_alg(),
+                    &hs.server_secret,
+                    &transcript,
+                    &msg.body,
+                )?;
                 break;
             }
             HS_NEW_SESSION_TICKET => {
@@ -247,7 +303,8 @@ async fn reality_handshake(
     transcript.extend_from_slice(&server_finished);
     let app = ApplicationKeys::derive(cipher, &hs.master_secret, &transcript);
 
-    let client_finished_body = finished_verify_data(&hs.client_secret, &transcript);
+    let client_finished_body =
+        finished_verify_data(cipher.hash_alg(), &hs.client_secret, &transcript);
     let mut client_finished = Vec::with_capacity(4 + client_finished_body.len());
     client_finished.push(HS_FINISHED);
     put_u24(client_finished_body.len(), &mut client_finished);
@@ -569,44 +626,122 @@ fn transport_io_error(e: TransportError) -> io::Error {
 fn build_reality_client_hello(
     server_name: &str,
     alpn: &[String],
+    profile: ClientHelloProfile,
     random: &[u8; 32],
     key_share: &[u8; 32],
     auth_key: &[u8; 32],
     reality: &RealityConfig,
 ) -> Result<(Vec<u8>, [u8; 32])> {
+    match profile {
+        ClientHelloProfile::Chrome => {
+            build_chrome_client_hello(server_name, alpn, random, key_share, auth_key, reality)
+        }
+    }
+}
+
+fn build_chrome_client_hello(
+    server_name: &str,
+    alpn: &[String],
+    random: &[u8; 32],
+    key_share: &[u8; 32],
+    auth_key: &[u8; 32],
+    reality: &RealityConfig,
+) -> Result<(Vec<u8>, [u8; 32])> {
+    let mut rng = rand::rng();
+    let grease_cipher = GREASE_VALUES[rng.random_range(0..GREASE_VALUES.len())];
+    let grease_group = GREASE_VALUES[rng.random_range(0..GREASE_VALUES.len())];
+    let grease_version = GREASE_VALUES[rng.random_range(0..GREASE_VALUES.len())];
+    let ext1_idx = rng.random_range(0..GREASE_VALUES.len());
+    let ext2_idx = (ext1_idx + rng.random_range(1..GREASE_VALUES.len())) % GREASE_VALUES.len();
+    let grease_ext1 = GREASE_VALUES[ext1_idx];
+    let grease_ext2 = GREASE_VALUES[ext2_idx];
+
     let mut body = Vec::with_capacity(512);
     body.extend_from_slice(&[0x03, 0x03]);
     body.extend_from_slice(random);
     body.push(32);
     body.extend_from_slice(&[0u8; 32]);
 
-    let ciphers = [TLS_AES_128_GCM_SHA256];
+    // Chrome cipher suite order with leading GREASE value, all three TLS 1.3
+    // suites, and standard TLS 1.2 suites for realistic ClientHello shape.
+    let ciphers = [
+        grease_cipher,
+        TLS_AES_128_GCM_SHA256,
+        TLS_AES_256_GCM_SHA384,
+        TLS_CHACHA20_POLY1305_SHA256,
+        0xc02b,
+        0xc02f,
+        0xc02c,
+        0xc030,
+        0xcca9,
+        0xcca8,
+        0xc013,
+        0xc014,
+        0x009c,
+        0x009d,
+        0x002f,
+        0x0035,
+    ];
     put_u16((ciphers.len() * 2) as u16, &mut body);
     for cipher in ciphers {
         put_u16(cipher, &mut body);
     }
     body.extend_from_slice(&[1, 0]);
 
-    let mut exts = Vec::new();
-    push_ext(&mut exts, 0, &server_name_ext(server_name)?);
-    push_ext(
-        &mut exts,
-        10,
-        &u16_list_ext(&[GROUP_X25519, 0x0017, 0x0018]),
-    );
-    push_ext(&mut exts, 11, &[1, 0]);
-    push_ext(
-        &mut exts,
-        13,
-        &u16_list_ext(&[0x0807, 0x0403, 0x0804, 0x0805]),
-    );
+    // Supported versions: GREASE, TLS 1.3 (0x0304), TLS 1.2 (0x0303).
+    let grease_ver_bytes = grease_version.to_be_bytes();
+    let supported_versions = [
+        6,
+        grease_ver_bytes[0],
+        grease_ver_bytes[1],
+        0x03,
+        0x04,
+        0x03,
+        0x03,
+    ];
+
+    // Chrome signature algorithms; includes Ed25519 (0x0807) for REALITY leaf certs.
+    let sig_algs = u16_list_ext(&[
+        0x0403, 0x0804, 0x0401, 0x0503, 0x0805, 0x0501, 0x0806, 0x0601, 0x0807,
+    ]);
+
+    // RFC 8701 §3.1: GREASE group in key_share must also appear in supported_groups.
+    let supported_groups = u16_list_ext(&[grease_group, GROUP_X25519, 0x0017, 0x0018]);
+    let key_share_data = chrome_key_share_ext(grease_group, key_share);
+
+    let mut perm_exts = vec![
+        (0u16, server_name_ext(server_name)?),
+        (23, Vec::new()),
+        (0xff01, vec![0x00]),
+        (10, supported_groups),
+        (11, vec![1, 0]),
+        (35, Vec::new()),
+        (5, vec![1, 0, 0, 0, 0]),
+        (13, sig_algs),
+        (18, Vec::new()),
+        (51, key_share_data),
+        (45, vec![1, 1]),
+        (43, supported_versions.to_vec()),
+    ];
     if !alpn.is_empty() {
-        push_ext(&mut exts, 16, &alpn_ext(alpn)?);
+        perm_exts.push((16, alpn_ext(alpn)?));
     }
-    push_ext(&mut exts, 35, &[]);
-    push_ext(&mut exts, 43, &[4, 0x03, 0x04, 0x03, 0x03]);
-    push_ext(&mut exts, 45, &[1, 1]);
-    push_ext(&mut exts, 51, &key_share_ext(key_share));
+    perm_exts.shuffle(&mut rng);
+
+    let mut exts = Vec::with_capacity(512);
+    push_ext(&mut exts, grease_ext1, &[]);
+    for (typ, data) in &perm_exts {
+        push_ext(&mut exts, *typ, data);
+    }
+    push_ext(&mut exts, grease_ext2, &[0x00]);
+
+    // RFC 7685 ClientHello padding (BoringSSL style: pad 256..511 to 512 bytes).
+    let unpadded_hello_len = 4 + body.len() + 2 + exts.len();
+    if (256..512).contains(&unpadded_hello_len) {
+        let pad_len = 512usize.saturating_sub(unpadded_hello_len + 4);
+        let padding = vec![0u8; pad_len];
+        push_ext(&mut exts, 21, &padding);
+    }
 
     put_u16(exts.len() as u16, &mut body);
     body.extend_from_slice(&exts);
@@ -699,15 +834,16 @@ fn u16_list_ext(values: &[u16]) -> Vec<u8> {
     out
 }
 
-fn key_share_ext(public_key: &[u8; 32]) -> Vec<u8> {
-    let mut entry = Vec::with_capacity(4 + public_key.len());
-    put_u16(GROUP_X25519, &mut entry);
-    put_u16(public_key.len() as u16, &mut entry);
-    entry.extend_from_slice(public_key);
-
-    let mut out = Vec::with_capacity(2 + entry.len());
-    put_u16(entry.len() as u16, &mut out);
-    out.extend_from_slice(&entry);
+fn chrome_key_share_ext(grease_group: u16, public_key: &[u8; 32]) -> Vec<u8> {
+    let entry_len = 4 + 1 + 4 + public_key.len();
+    let mut out = Vec::with_capacity(2 + entry_len);
+    put_u16(entry_len as u16, &mut out);
+    put_u16(grease_group, &mut out);
+    put_u16(1, &mut out);
+    out.push(0x00);
+    put_u16(GROUP_X25519, &mut out);
+    put_u16(public_key.len() as u16, &mut out);
+    out.extend_from_slice(public_key);
     out
 }
 
@@ -1024,7 +1160,7 @@ fn verify_reality_certificate(cert_der: &[u8], auth_key: &[u8; 32]) -> Result<()
         .map_err(|e| TransportError::Tls(format!("Reality HMAC-SHA512 init: {e}")))?;
     h.update(&ed25519_pubkey);
     let expected = h.finalize().into_bytes();
-    if expected.as_slice() == cert_signature.as_slice() {
+    if bool::from(expected.as_slice().ct_eq(cert_signature.as_slice())) {
         Ok(())
     } else {
         Err(TransportError::Tls(
@@ -1113,24 +1249,75 @@ fn der_read<'a>(input: &'a [u8], pos: &mut usize) -> Option<DerNode<'a>> {
     Some(DerNode { tag, value })
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum HashAlg {
+    Sha256,
+    Sha384,
+}
+
+impl HashAlg {
+    fn digest_len(self) -> usize {
+        match self {
+            Self::Sha256 => 32,
+            Self::Sha384 => 48,
+        }
+    }
+
+    fn digest(self, data: &[u8]) -> Vec<u8> {
+        match self {
+            Self::Sha256 => Sha256::digest(data).to_vec(),
+            Self::Sha384 => Sha384::digest(data).to_vec(),
+        }
+    }
+
+    fn hmac(self, key: &[u8], data: &[u8]) -> Vec<u8> {
+        match self {
+            Self::Sha256 => {
+                let mut h = <HmacSha256 as Mac>::new_from_slice(key)
+                    .expect("HMAC accepts any key length");
+                h.update(data);
+                h.finalize().into_bytes().to_vec()
+            }
+            Self::Sha384 => {
+                let mut h = <HmacSha384 as Mac>::new_from_slice(key)
+                    .expect("HMAC accepts any key length");
+                h.update(data);
+                h.finalize().into_bytes().to_vec()
+            }
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum CipherSuite {
     Aes128GcmSha256,
+    Aes256GcmSha384,
+    ChaCha20Poly1305Sha256,
 }
 
 impl CipherSuite {
     fn try_from(value: u16) -> Result<Self> {
         match value {
             TLS_AES_128_GCM_SHA256 => Ok(Self::Aes128GcmSha256),
+            TLS_AES_256_GCM_SHA384 => Ok(Self::Aes256GcmSha384),
+            TLS_CHACHA20_POLY1305_SHA256 => Ok(Self::ChaCha20Poly1305Sha256),
             other => Err(TransportError::Tls(format!(
                 "Reality TLS: unsupported cipher suite 0x{other:04x}"
             ))),
         }
     }
 
+    fn hash_alg(self) -> HashAlg {
+        match self {
+            Self::Aes128GcmSha256 | Self::ChaCha20Poly1305Sha256 => HashAlg::Sha256,
+            Self::Aes256GcmSha384 => HashAlg::Sha384,
+        }
+    }
+
     fn key_len(self) -> usize {
         match self {
             Self::Aes128GcmSha256 => 16,
+            Self::Aes256GcmSha384 | Self::ChaCha20Poly1305Sha256 => 32,
         }
     }
 }
@@ -1138,23 +1325,24 @@ impl CipherSuite {
 struct HandshakeKeys {
     client: RecordKey,
     server: RecordKey,
-    client_secret: [u8; 32],
-    server_secret: [u8; 32],
-    master_secret: [u8; 32],
+    client_secret: Vec<u8>,
+    server_secret: Vec<u8>,
+    master_secret: Vec<u8>,
 }
 
 impl HandshakeKeys {
     fn derive(cipher: CipherSuite, shared_secret: &[u8; 32], transcript: &[u8]) -> Self {
-        let zero = [0u8; 32];
-        let empty_hash = Sha256::digest([]);
-        let early_secret = hkdf_extract(&zero, &zero);
-        let derived = derive_secret(&early_secret, b"derived", &empty_hash);
-        let handshake_secret = hkdf_extract(&derived, shared_secret);
-        let transcript_hash = Sha256::digest(transcript);
-        let client_secret = derive_secret(&handshake_secret, b"c hs traffic", &transcript_hash);
-        let server_secret = derive_secret(&handshake_secret, b"s hs traffic", &transcript_hash);
-        let derived = derive_secret(&handshake_secret, b"derived", &empty_hash);
-        let master_secret = hkdf_extract(&derived, &zero);
+        let hash = cipher.hash_alg();
+        let zero = vec![0u8; hash.digest_len()];
+        let empty_hash = hash.digest(&[]);
+        let early_secret = hkdf_extract(hash, &zero, &zero);
+        let derived = derive_secret(hash, &early_secret, b"derived", &empty_hash);
+        let handshake_secret = hkdf_extract(hash, &derived, shared_secret);
+        let transcript_hash = hash.digest(transcript);
+        let client_secret = derive_secret(hash, &handshake_secret, b"c hs traffic", &transcript_hash);
+        let server_secret = derive_secret(hash, &handshake_secret, b"s hs traffic", &transcript_hash);
+        let derived = derive_secret(hash, &handshake_secret, b"derived", &empty_hash);
+        let master_secret = hkdf_extract(hash, &derived, &zero);
         Self {
             client: RecordKey::new(cipher, &client_secret),
             server: RecordKey::new(cipher, &server_secret),
@@ -1171,10 +1359,11 @@ struct ApplicationKeys {
 }
 
 impl ApplicationKeys {
-    fn derive(cipher: CipherSuite, master_secret: &[u8; 32], transcript: &[u8]) -> Self {
-        let transcript_hash = Sha256::digest(transcript);
-        let client_secret = derive_secret(master_secret, b"c ap traffic", &transcript_hash);
-        let server_secret = derive_secret(master_secret, b"s ap traffic", &transcript_hash);
+    fn derive(cipher: CipherSuite, master_secret: &[u8], transcript: &[u8]) -> Self {
+        let hash = cipher.hash_alg();
+        let transcript_hash = hash.digest(transcript);
+        let client_secret = derive_secret(hash, master_secret, b"c ap traffic", &transcript_hash);
+        let server_secret = derive_secret(hash, master_secret, b"s ap traffic", &transcript_hash);
         Self {
             client: RecordKey::new(cipher, &client_secret),
             server: RecordKey::new(cipher, &server_secret),
@@ -1187,6 +1376,10 @@ enum AeadCipher {
     // default-build cipher and the reference the interop tests compare against.
     #[cfg_attr(feature = "reality-ring", allow(dead_code))]
     Aes128(Box<Aes128Gcm>),
+    #[cfg_attr(feature = "reality-ring", allow(dead_code))]
+    Aes256(Box<Aes256Gcm>),
+    #[cfg_attr(feature = "reality-ring", allow(dead_code))]
+    ChaCha20(Box<ChaCha20Poly1305>),
     #[cfg(feature = "reality-ring")]
     Ring(Box<ring::aead::LessSafeKey>),
 }
@@ -1198,9 +1391,10 @@ struct RecordKey {
 }
 
 impl RecordKey {
-    fn new(cipher_suite: CipherSuite, secret: &[u8; 32]) -> Self {
-        let key = hkdf_expand_label(secret, b"key", &[], cipher_suite.key_len());
-        let iv = hkdf_expand_label(secret, b"iv", &[], 12);
+    fn new(cipher_suite: CipherSuite, secret: &[u8]) -> Self {
+        let hash = cipher_suite.hash_alg();
+        let key = hkdf_expand_label(hash, secret, b"key", &[], cipher_suite.key_len());
+        let iv = hkdf_expand_label(hash, secret, b"iv", &[], 12);
         let mut iv_arr = [0u8; 12];
         iv_arr.copy_from_slice(&iv);
         let cipher = match cipher_suite {
@@ -1211,9 +1405,31 @@ impl RecordKey {
                         .expect("AES-128 key"),
                 )))
             }
+            #[cfg(feature = "reality-ring")]
+            CipherSuite::Aes256GcmSha384 => {
+                AeadCipher::Ring(Box::new(ring::aead::LessSafeKey::new(
+                    ring::aead::UnboundKey::new(&ring::aead::AES_256_GCM, &key)
+                        .expect("AES-256 key"),
+                )))
+            }
+            #[cfg(feature = "reality-ring")]
+            CipherSuite::ChaCha20Poly1305Sha256 => {
+                AeadCipher::Ring(Box::new(ring::aead::LessSafeKey::new(
+                    ring::aead::UnboundKey::new(&ring::aead::CHACHA20_POLY1305, &key)
+                        .expect("ChaCha20 key"),
+                )))
+            }
             #[cfg(not(feature = "reality-ring"))]
             CipherSuite::Aes128GcmSha256 => AeadCipher::Aes128(Box::new(
                 Aes128Gcm::new_from_slice(&key).expect("AES-128 key"),
+            )),
+            #[cfg(not(feature = "reality-ring"))]
+            CipherSuite::Aes256GcmSha384 => AeadCipher::Aes256(Box::new(
+                Aes256Gcm::new_from_slice(&key).expect("AES-256 key"),
+            )),
+            #[cfg(not(feature = "reality-ring"))]
+            CipherSuite::ChaCha20Poly1305Sha256 => AeadCipher::ChaCha20(Box::new(
+                ChaCha20Poly1305::new_from_slice(&key).expect("ChaCha20 key"),
             )),
         };
         Self {
@@ -1281,6 +1497,15 @@ impl RecordKey {
             AeadCipher::Aes128(c) => c
                 .encrypt_in_place_detached(Nonce::from_slice(nonce), aad, body)
                 .map_err(|e| TransportError::Tls(format!("TLS AES-128-GCM encrypt: {e}"))),
+            AeadCipher::Aes256(c) => c
+                .encrypt_in_place_detached(Nonce::from_slice(nonce), aad, body)
+                .map_err(|e| TransportError::Tls(format!("TLS AES-256-GCM encrypt: {e}"))),
+            AeadCipher::ChaCha20(c) => c
+                .encrypt_in_place_detached(chacha20poly1305::Nonce::from_slice(nonce), aad, body)
+                .map(|t| Tag::clone_from_slice(t.as_slice()))
+                .map_err(|e| {
+                    TransportError::Tls(format!("TLS ChaCha20-Poly1305 encrypt: {e}"))
+                }),
             #[cfg(feature = "reality-ring")]
             AeadCipher::Ring(k) => k
                 .seal_in_place_separate_tag(
@@ -1289,7 +1514,7 @@ impl RecordKey {
                     body,
                 )
                 .map(|t| Tag::clone_from_slice(t.as_ref()))
-                .map_err(|_| TransportError::Tls("TLS AES-128-GCM encrypt (ring)".into())),
+                .map_err(|_| TransportError::Tls("TLS AEAD encrypt (ring)".into())),
         }
     }
 
@@ -1304,10 +1529,23 @@ impl RecordKey {
             AeadCipher::Aes128(c) => c
                 .decrypt_in_place_detached(Nonce::from_slice(nonce), aad, body, tag)
                 .map_err(|e| TransportError::Tls(format!("TLS AES-128-GCM decrypt: {e}"))),
+            AeadCipher::Aes256(c) => c
+                .decrypt_in_place_detached(Nonce::from_slice(nonce), aad, body, tag)
+                .map_err(|e| TransportError::Tls(format!("TLS AES-256-GCM decrypt: {e}"))),
+            AeadCipher::ChaCha20(c) => c
+                .decrypt_in_place_detached(
+                    chacha20poly1305::Nonce::from_slice(nonce),
+                    aad,
+                    body,
+                    chacha20poly1305::Tag::from_slice(tag.as_slice()),
+                )
+                .map_err(|e| {
+                    TransportError::Tls(format!("TLS ChaCha20-Poly1305 decrypt: {e}"))
+                }),
             #[cfg(feature = "reality-ring")]
             AeadCipher::Ring(k) => {
                 let tag = ring::aead::Tag::try_from(tag.as_slice())
-                    .map_err(|_| TransportError::Tls("TLS AES-128-GCM tag length".into()))?;
+                    .map_err(|_| TransportError::Tls("TLS AEAD tag length".into()))?;
                 k.open_in_place_separate_tag(
                     ring::aead::Nonce::assume_unique_for_key(*nonce),
                     ring::aead::Aad::from(aad),
@@ -1316,15 +1554,20 @@ impl RecordKey {
                     0..,
                 )
                 .map(|_| ())
-                .map_err(|_| TransportError::Tls("TLS AES-128-GCM decrypt (ring)".into()))
+                .map_err(|_| TransportError::Tls("TLS AEAD decrypt (ring)".into()))
             }
         }
     }
 }
 
-fn verify_finished(secret: &[u8; 32], transcript: &[u8], received: &[u8]) -> Result<()> {
-    let expected = finished_verify_data(secret, transcript);
-    if expected.as_slice() == received {
+fn verify_finished(
+    hash: HashAlg,
+    secret: &[u8],
+    transcript: &[u8],
+    received: &[u8],
+) -> Result<()> {
+    let expected = finished_verify_data(hash, secret, transcript);
+    if bool::from(expected.as_slice().ct_eq(received)) {
         Ok(())
     } else {
         Err(TransportError::Tls(
@@ -1333,22 +1576,23 @@ fn verify_finished(secret: &[u8; 32], transcript: &[u8], received: &[u8]) -> Res
     }
 }
 
-fn finished_verify_data(secret: &[u8; 32], transcript: &[u8]) -> Vec<u8> {
-    let finished_key = hkdf_expand_label(secret, b"finished", &[], 32);
-    let transcript_hash = Sha256::digest(transcript);
-    let mut h = <HmacSha256 as Mac>::new_from_slice(&finished_key).expect("HMAC key");
-    h.update(&transcript_hash);
-    h.finalize().into_bytes().to_vec()
+fn finished_verify_data(hash: HashAlg, secret: &[u8], transcript: &[u8]) -> Vec<u8> {
+    let finished_key = hkdf_expand_label(hash, secret, b"finished", &[], hash.digest_len());
+    let transcript_hash = hash.digest(transcript);
+    hash.hmac(&finished_key, &transcript_hash)
 }
 
-fn derive_secret(secret: &[u8; 32], label: &[u8], transcript_hash: &[u8]) -> [u8; 32] {
-    let expanded = hkdf_expand_label(secret, label, transcript_hash, 32);
-    let mut out = [0u8; 32];
-    out.copy_from_slice(&expanded);
-    out
+fn derive_secret(hash: HashAlg, secret: &[u8], label: &[u8], transcript_hash: &[u8]) -> Vec<u8> {
+    hkdf_expand_label(hash, secret, label, transcript_hash, hash.digest_len())
 }
 
-fn hkdf_expand_label(secret: &[u8], label: &[u8], context: &[u8], len: usize) -> Vec<u8> {
+fn hkdf_expand_label(
+    hash: HashAlg,
+    secret: &[u8],
+    label: &[u8],
+    context: &[u8],
+    len: usize,
+) -> Vec<u8> {
     let mut info = Vec::with_capacity(2 + 1 + 6 + label.len() + 1 + context.len());
     put_u16(len as u16, &mut info);
     info.push((6 + label.len()) as u8);
@@ -1356,32 +1600,28 @@ fn hkdf_expand_label(secret: &[u8], label: &[u8], context: &[u8], len: usize) ->
     info.extend_from_slice(label);
     info.push(context.len() as u8);
     info.extend_from_slice(context);
-    hkdf_expand(secret, &info, len)
+    hkdf_expand(hash, secret, &info, len)
 }
 
 fn hkdf_sha256(secret: &[u8], salt: &[u8], info: &[u8], len: usize) -> Vec<u8> {
-    let prk = hkdf_extract(salt, secret);
-    hkdf_expand(&prk, info, len)
+    let prk = hkdf_extract(HashAlg::Sha256, salt, secret);
+    hkdf_expand(HashAlg::Sha256, &prk, info, len)
 }
 
-fn hkdf_extract(salt: &[u8], ikm: &[u8]) -> [u8; 32] {
-    let mut h = <HmacSha256 as Mac>::new_from_slice(salt).expect("HMAC accepts any key length");
-    h.update(ikm);
-    let mut out = [0u8; 32];
-    out.copy_from_slice(&h.finalize().into_bytes());
-    out
+fn hkdf_extract(hash: HashAlg, salt: &[u8], ikm: &[u8]) -> Vec<u8> {
+    hash.hmac(salt, ikm)
 }
 
-fn hkdf_expand(prk: &[u8], info: &[u8], len: usize) -> Vec<u8> {
+fn hkdf_expand(hash: HashAlg, prk: &[u8], info: &[u8], len: usize) -> Vec<u8> {
     let mut okm = Vec::with_capacity(len);
     let mut previous = Vec::new();
     let mut counter = 1u8;
     while okm.len() < len {
-        let mut h = <HmacSha256 as Mac>::new_from_slice(prk).expect("HMAC accepts any key length");
-        h.update(&previous);
-        h.update(info);
-        h.update(&[counter]);
-        previous = h.finalize().into_bytes().to_vec();
+        let mut msg = Vec::with_capacity(previous.len() + info.len() + 1);
+        msg.extend_from_slice(&previous);
+        msg.extend_from_slice(info);
+        msg.push(counter);
+        previous = hash.hmac(prk, &msg);
         okm.extend_from_slice(&previous);
         counter = counter.checked_add(1).expect("HKDF output too long");
     }
@@ -1403,7 +1643,7 @@ fn x25519(private: &[u8; 32], peer_public: &[u8; 32]) -> Result<[u8; 32]> {
     let out = x25519_dalek::x25519(*private, *peer_public);
     // An all-zero shared secret means the peer sent a low-order point; BoringSSL's
     // `X25519` reports that as a failure and RFC 7748 §6.1 requires rejecting it.
-    if out == [0u8; 32] {
+    if bool::from(out.ct_eq(&[0u8; 32])) {
         return Err(TransportError::Tls("X25519 ECDH failed".into()));
     }
     Ok(out)
@@ -1465,6 +1705,7 @@ mod tests {
         let (hello, _) = build_reality_client_hello(
             "example.com",
             &[],
+            ClientHelloProfile::Chrome,
             &random,
             &client_public,
             &auth_key,
@@ -1479,8 +1720,10 @@ mod tests {
     #[test]
     fn hkdf_expand_label_finished_len() {
         let secret = [1u8; 32];
-        let out = hkdf_expand_label(&secret, b"finished", &[], 32);
+        let out = hkdf_expand_label(HashAlg::Sha256, &secret, b"finished", &[], 32);
         assert_eq!(out.len(), 32);
+        let out384 = hkdf_expand_label(HashAlg::Sha384, &[2u8; 48], b"finished", &[], 48);
+        assert_eq!(out384.len(), 48);
     }
 
     // ─── AEAD record layer ───────────────────────────────────────────────────
@@ -1828,6 +2071,7 @@ mod tests {
         let (hello, returned_key) = build_reality_client_hello(
             "example.com",
             &[],
+            ClientHelloProfile::Chrome,
             &random,
             &client_public,
             &auth_key,
@@ -2145,30 +2389,37 @@ mod tests {
             let len = u16::from_be_bytes([client_hello[pos + 2], client_hello[pos + 3]]) as usize;
             let data = &client_hello[pos + 4..pos + 4 + len];
             if typ == 51 {
-                // ClientHello key_share carries a 2-byte list length, then
-                // one KeyShareEntry (group u16, len u16, key bytes).
-                let group = u16::from_be_bytes([data[2], data[3]]);
-                assert_eq!(group, GROUP_X25519, "test only supports X25519");
-                let mut key = [0u8; 32];
-                key.copy_from_slice(&data[6..38]);
-                return key;
+                let list_len = u16::from_be_bytes([data[0], data[1]]) as usize;
+                let mut epos = 2;
+                let list_end = 2 + list_len;
+                while epos < list_end {
+                    let group = u16::from_be_bytes([data[epos], data[epos + 1]]);
+                    let klen = u16::from_be_bytes([data[epos + 2], data[epos + 3]]) as usize;
+                    let key_bytes = &data[epos + 4..epos + 4 + klen];
+                    if group == GROUP_X25519 {
+                        let mut key = [0u8; 32];
+                        key.copy_from_slice(key_bytes);
+                        return key;
+                    }
+                    epos += 4 + klen;
+                }
             }
             pos += 4 + len;
         }
-        panic!("ClientHello carried no key_share extension");
+        panic!("ClientHello carried no X25519 key_share extension");
     }
 
-    /// Build a minimal, well-formed plaintext ServerHello: TLS 1.3, echoes
-    /// `session_id`, negotiates `TLS_AES_128_GCM_SHA256`, and carries an
-    /// unwrapped (server-style) X25519 `key_share`. Matches what
-    /// `parse_server_hello` expects.
-    fn build_fake_server_hello(session_id: &[u8], server_public: &[u8; 32]) -> Vec<u8> {
+    fn build_fake_server_hello_with_cipher(
+        session_id: &[u8],
+        server_public: &[u8; 32],
+        cipher_suite: u16,
+    ) -> Vec<u8> {
         let mut body = Vec::new();
         body.extend_from_slice(&[0x03, 0x03]);
         body.extend_from_slice(&[0xAAu8; 32]); // random; must not be the HRR magic
         body.push(session_id.len() as u8);
         body.extend_from_slice(session_id);
-        put_u16(TLS_AES_128_GCM_SHA256, &mut body);
+        put_u16(cipher_suite, &mut body);
         body.push(0); // compression
 
         let mut exts = Vec::new();
@@ -2186,6 +2437,14 @@ mod tests {
         put_u24(body.len(), &mut hello);
         hello.extend_from_slice(&body);
         hello
+    }
+
+    /// Build a minimal, well-formed plaintext ServerHello: TLS 1.3, echoes
+    /// `session_id`, negotiates `TLS_AES_128_GCM_SHA256`, and carries an
+    /// unwrapped (server-style) X25519 `key_share`. Matches what
+    /// `parse_server_hello` expects.
+    fn build_fake_server_hello(session_id: &[u8], server_public: &[u8; 32]) -> Vec<u8> {
+        build_fake_server_hello_with_cipher(session_id, server_public, TLS_AES_128_GCM_SHA256)
     }
 
     /// Drives `reality_handshake` against an in-memory duplex peer that
@@ -2269,7 +2528,13 @@ mod tests {
 
         let result = tokio::time::timeout(
             Duration::from_secs(10),
-            reality_handshake(Box::new(client_io), "example.com", &[], &reality),
+            reality_handshake(
+                Box::new(client_io),
+                "example.com",
+                &[],
+                ClientHelloProfile::Chrome,
+                &reality,
+            ),
         )
         .await
         .expect("handshake must not hang while the flood is rejected");
@@ -2283,6 +2548,376 @@ mod tests {
         );
 
         server_task.await.expect("server task must not panic");
+    }
+
+    fn is_grease_value(v: u16) -> bool {
+        GREASE_VALUES.contains(&v)
+    }
+
+    fn parse_client_hello_summary(hello: &[u8]) -> (Vec<u16>, Vec<(u16, Vec<u8>)>) {
+        assert_eq!(hello[0], HS_CLIENT_HELLO);
+        let body_len = read_u24(&hello[1..4]);
+        assert_eq!(hello.len(), 4 + body_len);
+        let mut pos = 4 + 2 + 32;
+        let sid_len = hello[pos] as usize;
+        assert_eq!(sid_len, 32);
+        pos += 1 + sid_len;
+        let cs_len = u16::from_be_bytes([hello[pos], hello[pos + 1]]) as usize;
+        pos += 2;
+        let ciphers = hello[pos..pos + cs_len]
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|c| u16::from_be_bytes(*c))
+            .collect();
+        pos += cs_len;
+        let cm_len = hello[pos] as usize;
+        pos += 1 + cm_len;
+        let ext_len = u16::from_be_bytes([hello[pos], hello[pos + 1]]) as usize;
+        pos += 2;
+        assert_eq!(pos + ext_len, hello.len());
+        let mut exts = Vec::new();
+        while pos < hello.len() {
+            let typ = u16::from_be_bytes([hello[pos], hello[pos + 1]]);
+            let len = u16::from_be_bytes([hello[pos + 2], hello[pos + 3]]) as usize;
+            exts.push((typ, hello[pos + 4..pos + 4 + len].to_vec()));
+            pos += 4 + len;
+        }
+        (ciphers, exts)
+    }
+
+    #[test]
+    fn chrome_client_hello_includes_grease_suites_and_padding() {
+        let reality = RealityConfig {
+            public_key: [9u8; 32],
+            short_id: [1, 2, 3, 4, 5, 6, 7, 8],
+            support_x25519_mlkem768: false,
+        };
+        let alpn = vec!["h2".to_string(), "http/1.1".to_string()];
+        let (hello, _) = build_reality_client_hello(
+            "cdn.example.net",
+            &alpn,
+            ClientHelloProfile::Chrome,
+            &[7u8; 32],
+            &[3u8; 32],
+            &[5u8; 32],
+            &reality,
+        )
+        .expect("chrome client hello");
+
+        assert_eq!(hello.len(), 512, "ClientHello should be padded to 512 bytes");
+        let (ciphers, exts) = parse_client_hello_summary(&hello);
+        assert!(is_grease_value(ciphers[0]), "leading cipher must be GREASE");
+        assert!(ciphers.contains(&TLS_AES_128_GCM_SHA256));
+        assert!(ciphers.contains(&TLS_AES_256_GCM_SHA384));
+        assert!(ciphers.contains(&TLS_CHACHA20_POLY1305_SHA256));
+        assert!(ciphers.len() >= 16);
+
+        // Leading GREASE extension, trailing GREASE extension, then optional padding (21).
+        let first_ext = exts.first().expect("leading extension");
+        assert!(is_grease_value(first_ext.0));
+        assert!(first_ext.1.is_empty());
+
+        let non_pad_last = exts
+            .iter()
+            .rev()
+            .find(|(typ, _)| *typ != 21)
+            .expect("trailing extension");
+        assert!(is_grease_value(non_pad_last.0));
+        assert_ne!(non_pad_last.0, first_ext.0);
+        assert_eq!(non_pad_last.1, vec![0x00]);
+
+        let padding_ext = exts
+            .iter()
+            .find(|(typ, _)| *typ == 21)
+            .expect("padding extension");
+        assert!(padding_ext.1.iter().all(|&b| b == 0));
+
+        // RFC 8701 §3.1: GREASE group in key_share must also appear in supported_groups.
+        let groups_data = &exts.iter().find(|(t, _)| *t == 10).unwrap().1;
+        let groups: Vec<u16> = groups_data[2..]
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|c| u16::from_be_bytes(*c))
+            .collect();
+        let ks_data = &exts.iter().find(|(t, _)| *t == 51).unwrap().1;
+        let ks_grease = u16::from_be_bytes([ks_data[2], ks_data[3]]);
+        assert!(is_grease_value(ks_grease));
+        assert!(groups.contains(&ks_grease));
+        assert!(groups.contains(&GROUP_X25519));
+
+        // Signature algorithms must advertise Ed25519 (0x0807) for REALITY leaf certs.
+        let sig_data = &exts.iter().find(|(t, _)| *t == 13).unwrap().1;
+        assert!(sig_data[2..]
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .any(|c| u16::from_be_bytes(*c) == 0x0807));
+
+        // Supported versions: GREASE + TLS 1.3 + TLS 1.2.
+        let vers_data = &exts.iter().find(|(t, _)| *t == 43).unwrap().1;
+        let vers: Vec<u16> = vers_data[1..]
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|c| u16::from_be_bytes(*c))
+            .collect();
+        assert!(is_grease_value(vers[0]));
+        assert!(vers.contains(&0x0304));
+        assert!(vers.contains(&0x0303));
+        assert!(exts.iter().any(|(t, _)| *t == 16));
+    }
+
+    #[test]
+    fn chrome_client_hello_permutes_extension_order() {
+        let reality = RealityConfig {
+            public_key: [9u8; 32],
+            short_id: [1, 2, 3, 4, 5, 6, 7, 8],
+            support_x25519_mlkem768: false,
+        };
+        let mut seen = std::collections::HashSet::new();
+        for _ in 0..24 {
+            let (hello, _) = build_reality_client_hello(
+                "example.com",
+                &[],
+                ClientHelloProfile::Chrome,
+                &[7u8; 32],
+                &[3u8; 32],
+                &[5u8; 32],
+                &reality,
+            )
+            .unwrap();
+            let (_, exts) = parse_client_hello_summary(&hello);
+            let order: Vec<u16> = exts
+                .into_iter()
+                .map(|(t, _)| t)
+                .filter(|t| !is_grease_value(*t) && *t != 21)
+                .collect();
+            seen.insert(order);
+        }
+        assert!(
+            seen.len() >= 2,
+            "expected permuted extension orderings across Chrome ClientHellos"
+        );
+    }
+
+    #[test]
+    fn constant_time_verifiers_reject_mismatches_and_wrong_lengths() {
+        let auth_key = [0x33u8; 32];
+        let pubkey = [0x44u8; 32];
+        let valid_sig = reality_cert_hmac(&auth_key, &pubkey);
+
+        let mut flipped = valid_sig.clone();
+        flipped[0] ^= 0x01;
+        assert!(verify_reality_certificate(
+            &build_test_ed25519_cert(&pubkey, &flipped),
+            &auth_key
+        )
+        .is_err());
+
+        let short_sig = &valid_sig[..63];
+        assert!(verify_reality_certificate(
+            &build_test_ed25519_cert(&pubkey, short_sig),
+            &auth_key
+        )
+        .is_err());
+
+        let mut long_sig = valid_sig.clone();
+        long_sig.push(0x00);
+        assert!(verify_reality_certificate(
+            &build_test_ed25519_cert(&pubkey, &long_sig),
+            &auth_key
+        )
+        .is_err());
+
+        let secret = vec![0x55u8; 48];
+        let transcript = b"transcript";
+        let valid_fin = finished_verify_data(HashAlg::Sha384, &secret, transcript);
+        assert!(verify_finished(HashAlg::Sha384, &secret, transcript, &valid_fin).is_ok());
+
+        let mut bad_fin = valid_fin.clone();
+        bad_fin[47] ^= 0x80;
+        assert!(verify_finished(HashAlg::Sha384, &secret, transcript, &bad_fin).is_err());
+        assert!(verify_finished(HashAlg::Sha384, &secret, transcript, &valid_fin[..32]).is_err());
+
+        // Low-order all-zero point must be rejected in constant time.
+        assert!(x25519(&[0x12u8; 32], &[0u8; 32]).is_err());
+    }
+
+    #[test]
+    fn record_key_supports_all_tls13_cipher_suites() {
+        for suite in [
+            CipherSuite::Aes128GcmSha256,
+            CipherSuite::Aes256GcmSha384,
+            CipherSuite::ChaCha20Poly1305Sha256,
+        ] {
+            let secret = vec![0x7au8; suite.hash_alg().digest_len()];
+            let mut sender = RecordKey::new(suite, &secret);
+            let mut receiver = RecordKey::new(suite, &secret);
+
+            for payload in [b"alpha".as_slice(), b"beta-payload".as_slice()] {
+                let mut record = sender
+                    .seal(TLS_RECORD_APPLICATION_DATA, payload)
+                    .expect("seal");
+                let header: [u8; 5] = record[..5].try_into().unwrap();
+                let (inner, out) = receiver.open(&header, &record[5..]).expect("open");
+                assert_eq!(inner, TLS_RECORD_APPLICATION_DATA);
+                assert_eq!(out, payload);
+
+                // Tampering with ciphertext/tag must fail decryption without advancing receiver seq mismatch confusion.
+                let mut bad_receiver = RecordKey::new(suite, &secret);
+                bad_receiver.seq = receiver.seq - 1;
+                let last = record.len() - 1;
+                record[last] ^= 0x01;
+                assert!(bad_receiver.open(&header, &record[5..]).is_err());
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn reality_handshake_succeeds_across_all_tls13_cipher_suites() {
+        for (suite_id, suite) in [
+            (TLS_AES_128_GCM_SHA256, CipherSuite::Aes128GcmSha256),
+            (TLS_AES_256_GCM_SHA384, CipherSuite::Aes256GcmSha384),
+            (
+                TLS_CHACHA20_POLY1305_SHA256,
+                CipherSuite::ChaCha20Poly1305Sha256,
+            ),
+        ] {
+            let (client_io, server_io) = tokio::io::duplex(64 * 1024);
+
+            let mut server_static_priv = [0x22u8; 32];
+            clamp_x25519_private(&mut server_static_priv);
+            let server_static_pub = x25519_public_from_private(&server_static_priv);
+
+            let reality = RealityConfig {
+                public_key: server_static_pub,
+                short_id: [1, 2, 3, 4, 5, 6, 7, 8],
+                support_x25519_mlkem768: false,
+            };
+
+            let server_task = tokio::spawn(async move {
+                let mut server_io = server_io;
+                let ch_rec = read_record(&mut server_io).await.unwrap().unwrap();
+                let ch = ch_rec.payload;
+                let client_pub = extract_client_key_share(&ch);
+                let session_id = ch[39..71].to_vec();
+
+                let auth_ecdh = x25519(&server_static_priv, &client_pub).unwrap();
+                let reality_auth_key = hkdf_sha256(&auth_ecdh, &ch[6..26], b"REALITY", 32);
+
+                let mut server_eph_priv = [0x33u8; 32];
+                clamp_x25519_private(&mut server_eph_priv);
+                let server_eph_pub = x25519_public_from_private(&server_eph_priv);
+                let shared_secret = x25519(&server_eph_priv, &client_pub).unwrap();
+
+                let sh = build_fake_server_hello_with_cipher(
+                    &session_id,
+                    &server_eph_pub,
+                    suite_id,
+                );
+                server_io
+                    .write_all(&wrap_plain_record(TLS_RECORD_HANDSHAKE, &sh).unwrap())
+                    .await
+                    .unwrap();
+                server_io.flush().await.unwrap();
+
+                let mut transcript = ch;
+                transcript.extend_from_slice(&sh);
+                let hs = HandshakeKeys::derive(suite, &shared_secret, &transcript);
+                let mut server_hs = hs.server;
+                let mut client_hs = hs.client;
+
+                let ee = handshake_message(HS_ENCRYPTED_EXTENSIONS, vec![0, 0]).raw;
+                let cert_pub = [0x44u8; 32];
+                let cert_sig = reality_cert_hmac(&reality_auth_key, &cert_pub);
+                let cert_der = build_test_ed25519_cert(&cert_pub, &cert_sig);
+                let mut cert_body = vec![0u8]; // context len
+                let mut entry = Vec::new();
+                put_u24(cert_der.len(), &mut entry);
+                entry.extend_from_slice(&cert_der);
+                put_u16(0, &mut entry); // cert extensions
+                put_u24(entry.len(), &mut cert_body);
+                cert_body.extend_from_slice(&entry);
+                let cert = handshake_message(HS_CERTIFICATE, cert_body).raw;
+                let cv = handshake_message(HS_CERTIFICATE_VERIFY, vec![0x08, 0x07, 0, 1, 0]).raw;
+
+                transcript.extend_from_slice(&ee);
+                transcript.extend_from_slice(&cert);
+                transcript.extend_from_slice(&cv);
+                let fin_data = finished_verify_data(suite.hash_alg(), &hs.server_secret, &transcript);
+                let fin = handshake_message(HS_FINISHED, fin_data).raw;
+                transcript.extend_from_slice(&fin);
+
+                // Coalesce EncryptedExtensions + Certificate + CertificateVerify + Finished
+                // into one encrypted flight buffer, matching real TLS 1.3 servers.
+                let mut flight = Vec::new();
+                flight.extend_from_slice(&ee);
+                flight.extend_from_slice(&cert);
+                flight.extend_from_slice(&cv);
+                flight.extend_from_slice(&fin);
+                server_io
+                    .write_all(&server_hs.seal(TLS_RECORD_HANDSHAKE, &flight).unwrap())
+                    .await
+                    .unwrap();
+                server_io.flush().await.unwrap();
+
+                let mut c_buf = VecDeque::new();
+                fill_decrypted_handshake(&mut server_io, &mut client_hs, &mut c_buf)
+                    .await
+                    .unwrap();
+                let c_fin = pop_handshake_message(&mut c_buf).unwrap();
+                assert_eq!(c_fin.typ, HS_FINISHED);
+                verify_finished(
+                    suite.hash_alg(),
+                    &hs.client_secret,
+                    &transcript,
+                    &c_fin.body,
+                )
+                .unwrap();
+
+                let app = ApplicationKeys::derive(suite, &hs.master_secret, &transcript);
+                let mut server_stream = RealityTlsStream {
+                    inner: Box::new(server_io),
+                    read_key: app.client,
+                    write_key: app.server,
+                    read_raw_passthrough: false,
+                    write_raw_passthrough: false,
+                    read_plain: VecDeque::new(),
+                    read_state: StreamReadState::Header {
+                        buf: [0; 5],
+                        pos: 0,
+                    },
+                    write_pending: None,
+                };
+                let mut ping = [0u8; 4];
+                server_stream.read_exact(&mut ping).await.unwrap();
+                assert_eq!(&ping, b"ping");
+                server_stream.write_all(b"pong").await.unwrap();
+                server_stream.flush().await.unwrap();
+            });
+
+            let config = TlsConfig {
+                enabled: true,
+                sni: Some("example.com".into()),
+                alpn: vec!["h2".into()],
+                skip_cert_verify: false,
+                client_cert: None,
+                fingerprint: Some("chrome".into()),
+                additional_roots: Vec::new(),
+                ech: None,
+                reality: Some(reality),
+            };
+            let layer = RealityTlsLayer::new(&config).unwrap();
+            let mut client_stream = layer.connect(Box::new(client_io)).await.unwrap();
+            client_stream.write_all(b"ping").await.unwrap();
+            client_stream.flush().await.unwrap();
+            let mut pong = [0u8; 4];
+            client_stream.read_exact(&mut pong).await.unwrap();
+            assert_eq!(&pong, b"pong");
+            server_task.await.unwrap();
+        }
     }
 }
 
@@ -2346,37 +2981,55 @@ mod reality_ring_interop_tests {
     /// through the real RecordKey seal/open path (header AAD, nonce sequence, inner type).
     #[test]
     fn record_key_ring_path_matches_rustcrypto_wire_format() {
-        let secret = [0x5au8; 32];
-        let mut ring_sender = RecordKey::new(CipherSuite::Aes128GcmSha256, &secret);
-        assert!(matches!(ring_sender.cipher, AeadCipher::Ring(_)));
-        let key = hkdf_expand_label(&secret, b"key", &[], 16);
-        let mut rc_receiver = RecordKey {
-            cipher: AeadCipher::Aes128(Box::new(Aes128Gcm::new_from_slice(&key).unwrap())),
-            iv: ring_sender.iv,
-            seq: 0,
-        };
-        for payload in [b"one".as_slice(), b"two two".as_slice()] {
-            let record = ring_sender
-                .seal(TLS_RECORD_APPLICATION_DATA, payload)
+        for suite in [
+            CipherSuite::Aes128GcmSha256,
+            CipherSuite::Aes256GcmSha384,
+            CipherSuite::ChaCha20Poly1305Sha256,
+        ] {
+            let hash = suite.hash_alg();
+            let secret = vec![0x5au8; hash.digest_len()];
+            let mut ring_sender = RecordKey::new(suite, &secret);
+            assert!(matches!(ring_sender.cipher, AeadCipher::Ring(_)));
+            let key = hkdf_expand_label(hash, &secret, b"key", &[], suite.key_len());
+            let mk_rc = || match suite {
+                CipherSuite::Aes128GcmSha256 => {
+                    AeadCipher::Aes128(Box::new(Aes128Gcm::new_from_slice(&key).unwrap()))
+                }
+                CipherSuite::Aes256GcmSha384 => {
+                    AeadCipher::Aes256(Box::new(Aes256Gcm::new_from_slice(&key).unwrap()))
+                }
+                CipherSuite::ChaCha20Poly1305Sha256 => {
+                    AeadCipher::ChaCha20(Box::new(ChaCha20Poly1305::new_from_slice(&key).unwrap()))
+                }
+            };
+            let mut rc_receiver = RecordKey {
+                cipher: mk_rc(),
+                iv: ring_sender.iv,
+                seq: 0,
+            };
+            for payload in [b"one".as_slice(), b"two two".as_slice()] {
+                let record = ring_sender
+                    .seal(TLS_RECORD_APPLICATION_DATA, payload)
+                    .unwrap();
+                let header: [u8; 5] = record[..5].try_into().unwrap();
+                let (ty, plain) = rc_receiver.open(&header, &record[5..]).unwrap();
+                assert_eq!(ty, TLS_RECORD_APPLICATION_DATA);
+                assert_eq!(plain, payload);
+            }
+            let mut rc_sender = RecordKey {
+                cipher: mk_rc(),
+                iv: ring_sender.iv,
+                seq: 0,
+            };
+            let mut ring_receiver = RecordKey::new(suite, &secret);
+            let record = rc_sender
+                .seal(TLS_RECORD_APPLICATION_DATA, b"back")
                 .unwrap();
             let header: [u8; 5] = record[..5].try_into().unwrap();
-            let (ty, plain) = rc_receiver.open(&header, &record[5..]).unwrap();
-            assert_eq!(ty, TLS_RECORD_APPLICATION_DATA);
-            assert_eq!(plain, payload);
+            assert_eq!(
+                ring_receiver.open(&header, &record[5..]).unwrap().1,
+                b"back"
+            );
         }
-        let mut rc_sender = RecordKey {
-            cipher: AeadCipher::Aes128(Box::new(Aes128Gcm::new_from_slice(&key).unwrap())),
-            iv: ring_sender.iv,
-            seq: 0,
-        };
-        let mut ring_receiver = RecordKey::new(CipherSuite::Aes128GcmSha256, &secret);
-        let record = rc_sender
-            .seal(TLS_RECORD_APPLICATION_DATA, b"back")
-            .unwrap();
-        let header: [u8; 5] = record[..5].try_into().unwrap();
-        assert_eq!(
-            ring_receiver.open(&header, &record[5..]).unwrap().1,
-            b"back"
-        );
     }
 }

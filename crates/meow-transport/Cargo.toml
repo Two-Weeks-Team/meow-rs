@@ -42,6 +42,7 @@ reality = [
     "tls",
     "dep:rand",
     "dep:x25519-dalek",
+    "dep:chacha20poly1305",
 ]
 # reality-ring: opt-in faster REALITY record AEAD using ring's AES-128-GCM (NEON/AES-NI
 # paths). Same algorithm and wire bytes as the default RustCrypto path; off by default so
@@ -84,6 +85,8 @@ aes-gcm = { workspace = true }
 ring = { version = "0.17", optional = true }
 hmac = { workspace = true }
 sha2 = { workspace = true }
+subtle = { workspace = true }
+chacha20poly1305 = { workspace = true, optional = true }
 
 # tls feature
 tokio-rustls    = { workspace = true, optional = true }
