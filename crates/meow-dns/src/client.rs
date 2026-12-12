@@ -784,7 +784,9 @@ impl<S: AsyncReadExt + Unpin> ChunkStreamReader<'_, S> {
         let mut line = Vec::new();
         loop {
             if line.len() >= max_len {
-                return Err(ClientError::Protocol("doh: chunked metadata line too large"));
+                return Err(ClientError::Protocol(
+                    "doh: chunked metadata line too large",
+                ));
             }
             let b = self.ensure_byte().await?;
             line.push(b);
@@ -845,7 +847,9 @@ async fn read_chunked_body<S: AsyncReadExt + Unpin>(
             .checked_add(chunk_size)
             .is_none_or(|total| total > max_bytes)
         {
-            return Err(ClientError::Protocol("doh: response body exceeds 64 KiB limit"));
+            return Err(ClientError::Protocol(
+                "doh: response body exceeds 64 KiB limit",
+            ));
         }
         let old_len = body.len();
         body.resize(old_len + chunk_size, 0);
@@ -967,7 +971,9 @@ async fn doh_exchange_on_stream(
 
     if let Some(len) = content_length {
         if len > MAX_DOH_RESPONSE_BYTES {
-            return Err(ClientError::Protocol("doh: response body exceeds 64 KiB limit"));
+            return Err(ClientError::Protocol(
+                "doh: response body exceeds 64 KiB limit",
+            ));
         }
         if leftover.len() > len {
             return Ok((leftover[..len].to_vec(), None));
@@ -982,13 +988,20 @@ async fn doh_exchange_on_stream(
     }
 
     if leftover.len() > MAX_DOH_RESPONSE_BYTES {
-        return Err(ClientError::Protocol("doh: response body exceeds 64 KiB limit"));
+        return Err(ClientError::Protocol(
+            "doh: response body exceeds 64 KiB limit",
+        ));
     }
     let mut body = leftover.to_vec();
     let remaining_cap = (MAX_DOH_RESPONSE_BYTES + 1 - body.len()) as u64;
-    (&mut stream).take(remaining_cap).read_to_end(&mut body).await?;
+    (&mut stream)
+        .take(remaining_cap)
+        .read_to_end(&mut body)
+        .await?;
     if body.len() > MAX_DOH_RESPONSE_BYTES {
-        return Err(ClientError::Protocol("doh: response body exceeds 64 KiB limit"));
+        return Err(ClientError::Protocol(
+            "doh: response body exceeds 64 KiB limit",
+        ));
     }
     Ok((body, None))
 }
@@ -1355,7 +1368,10 @@ mod tests {
         });
 
         let client = DnsClient::udp(addr).with_timeout(Duration::from_secs(1));
-        let (ips, _) = client.lookup_ip_with_ipv6("only4.example", false).await.unwrap();
+        let (ips, _) = client
+            .lookup_ip_with_ipv6("only4.example", false)
+            .await
+            .unwrap();
         srv.await.unwrap();
         assert_eq!(qcount.load(Ordering::Relaxed), 1);
         assert_eq!(ips, vec![IpAddr::V4(Ipv4Addr::new(198, 51, 100, 10))]);
@@ -1474,7 +1490,9 @@ mod tests {
                 assert!(
                     matches!(
                         res,
-                        Err(ClientError::Protocol("doh: response body exceeds 64 KiB limit"))
+                        Err(ClientError::Protocol(
+                            "doh: response body exceeds 64 KiB limit"
+                        ))
                     ),
                     "mode {mode} got {res:?}"
                 );
