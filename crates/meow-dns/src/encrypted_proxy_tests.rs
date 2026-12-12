@@ -18,7 +18,7 @@ fn unhex(s: &str) -> Vec<u8> {
         .collect()
 }
 
-fn tls_configs() -> (Arc<rustls::ClientConfig>, Arc<rustls::ServerConfig>) {
+pub(super) fn tls_configs() -> (Arc<rustls::ClientConfig>, Arc<rustls::ServerConfig>) {
     let cert = rustls::pki_types::CertificateDer::from(unhex(CERT));
     let key = rustls::pki_types::PrivatePkcs8KeyDer::from(unhex(KEY));
     let provider = Arc::new(rustls::crypto::ring::default_provider());
