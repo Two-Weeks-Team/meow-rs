@@ -66,13 +66,15 @@ pub type NameserverPolicyMatcher = Arc<dyn Fn(&str) -> bool + Send + Sync + 'sta
 
 struct MatcherPolicyEntry {
     matcher: NameserverPolicyMatcher,
-    entry: PolicyEntry,
+    entry_idx: u32,
 }
 
-/// Per-domain nameserver routing: exact matches and `+.` wildcard prefixes.
+/// Per-domain nameserver routing: exact matches, `+.` wildcard prefixes,
+/// and dynamic fallback matchers backed by a deduplicated table of entries.
 pub struct NameserverPolicy {
-    exact: HashMap<String, PolicyEntry>,
-    wildcard: DomainTrie<PolicyEntry>,
+    entries: Vec<PolicyEntry>,
+    exact: HashMap<Box<str>, u32>,
+    wildcard: DomainTrie<u32>,
     matchers: Vec<MatcherPolicyEntry>,
 }
 
@@ -85,43 +87,105 @@ impl Default for NameserverPolicy {
 impl NameserverPolicy {
     pub fn new() -> Self {
         Self {
+            entries: Vec::new(),
             exact: HashMap::new(),
             wildcard: DomainTrie::new(),
             matchers: Vec::new(),
         }
     }
 
+    /// Intern a [`PolicyEntry`] (matching on identical `Arc<DnsClient>` lists)
+    /// and return its compact table index.
+    pub fn add_entry(&mut self, entry: PolicyEntry) -> u32 {
+        if let Some(idx) = self.entries.iter().position(|existing| {
+            existing.nameservers.len() == entry.nameservers.len()
+                && existing
+                    .nameservers
+                    .iter()
+                    .zip(entry.nameservers.iter())
+                    .all(|(a, b)| Arc::ptr_eq(a, b))
+        }) {
+            return idx as u32;
+        }
+        self.entries.push(entry);
+        u32::try_from(self.entries.len() - 1).expect("nameserver policy entry count overflow")
+    }
+
+    /// Insert an exact domain match referencing an entry returned by [`Self::add_entry`].
+    pub fn insert_exact_id(&mut self, domain: &str, entry_id: u32) {
+        debug_assert!((entry_id as usize) < self.entries.len());
+        if let Some(slot) = self.exact.get_mut(domain) {
+            *slot = entry_id;
+        } else {
+            self.exact.insert(domain.into(), entry_id);
+        }
+    }
+
+    /// Insert a wildcard pattern referencing an entry returned by [`Self::add_entry`].
+    ///
+    /// For `+.domain` patterns, also inserts `domain` into the wildcard trie so
+    /// root matches reuse the same trie node without duplicating into `exact`.
+    pub fn insert_wildcard_id(&mut self, pattern: &str, entry_id: u32) {
+        debug_assert!((entry_id as usize) < self.entries.len());
+        self.wildcard.insert(pattern, entry_id);
+        if let Some(bare) = pattern.strip_prefix("+.") {
+            if !bare.is_empty() {
+                self.wildcard.insert(bare, entry_id);
+            }
+        }
+    }
+
+    /// Append a predicate matcher referencing an entry returned by [`Self::add_entry`].
+    pub fn insert_matcher_id(&mut self, matcher: NameserverPolicyMatcher, entry_id: u32) {
+        debug_assert!((entry_id as usize) < self.entries.len());
+        self.matchers.push(MatcherPolicyEntry {
+            matcher,
+            entry_idx: entry_id,
+        });
+    }
+
     pub fn insert_exact(&mut self, domain: String, entry: PolicyEntry) {
-        self.exact.insert(domain, entry);
+        let id = self.add_entry(entry);
+        if let Some(slot) = self.exact.get_mut(domain.as_str()) {
+            *slot = id;
+        } else {
+            self.exact.insert(domain.into_boxed_str(), id);
+        }
     }
 
     /// Insert a `+.` wildcard pattern. Also inserts an exact match for the root
-    /// domain since `DomainTrie`'s `+.` semantics don't include the root itself.
+    /// domain into the wildcard trie since `DomainTrie`'s `+.` semantics only
+    /// cover subdomains.
     pub fn insert_wildcard(&mut self, pattern: &str, entry: PolicyEntry) {
-        // Insert root domain explicitly: DomainTrie's +. doesn't match root.
-        if let Some(bare) = pattern.strip_prefix("+.") {
-            self.exact
-                .entry(bare.to_string())
-                .or_insert_with(|| entry.clone());
-        }
-        self.wildcard.insert(pattern, entry);
+        let id = self.add_entry(entry);
+        self.insert_wildcard_id(pattern, id);
     }
 
     pub fn insert_matcher(&mut self, matcher: NameserverPolicyMatcher, entry: PolicyEntry) {
-        self.matchers.push(MatcherPolicyEntry { matcher, entry });
+        let id = self.add_entry(entry);
+        self.insert_matcher_id(matcher, id);
+    }
+
+    /// Seal the internal wildcard trie and shrink collections after construction
+    /// is complete. Callers must not insert additional wildcard rules afterward.
+    pub fn seal(&mut self) {
+        self.wildcard.seal();
+        self.entries.shrink_to_fit();
+        self.exact.shrink_to_fit();
+        self.matchers.shrink_to_fit();
     }
 
     pub fn lookup(&self, domain: &str) -> Option<&PolicyEntry> {
-        if let Some(e) = self.exact.get(domain) {
-            return Some(e);
+        if let Some(&idx) = self.exact.get(domain) {
+            return self.entries.get(idx as usize);
         }
-        if let Some(e) = self.wildcard.search(domain) {
-            return Some(e);
+        if let Some(&idx) = self.wildcard.search(domain) {
+            return self.entries.get(idx as usize);
         }
         self.matchers
             .iter()
             .find(|entry| (entry.matcher)(domain))
-            .map(|entry| &entry.entry)
+            .and_then(|entry| self.entries.get(entry.entry_idx as usize))
     }
 }
 
@@ -358,7 +422,11 @@ fn authority_label(addr: &HostOrIp, port: u16, default_port: u16) -> String {
     }
 }
 
-async fn query_pool(clients: &[Arc<DnsClient>], host: &str, ipv6: bool) -> Option<PoolLookupResult> {
+async fn query_pool(
+    clients: &[Arc<DnsClient>],
+    host: &str,
+    ipv6: bool,
+) -> Option<PoolLookupResult> {
     match clients.len() {
         0 => None,
         1 => match clients[0].lookup_ip_with_ipv6(host, ipv6).await {
@@ -2138,5 +2206,120 @@ mod tests {
         pol.insert_matcher(Arc::new(|domain| domain.ends_with(".cn")), entry);
         assert!(pol.lookup("example.cn").is_some());
         assert!(pol.lookup("example.com").is_none());
+    }
+
+    #[test]
+    fn nameserver_policy_exact_overrides_wildcard_regardless_of_order() {
+        let wildcard_ns = Arc::new(DnsClient::udp("127.0.0.1:5353".parse().unwrap()));
+        let exact_ns = Arc::new(DnsClient::udp("127.0.0.1:5354".parse().unwrap()));
+        let override_ns = Arc::new(DnsClient::udp("127.0.0.1:5355".parse().unwrap()));
+
+        for wildcard_first in [true, false] {
+            let mut pol = NameserverPolicy::new();
+            let w_entry = PolicyEntry {
+                nameservers: vec![Arc::clone(&wildcard_ns)],
+            };
+            let e_entry = PolicyEntry {
+                nameservers: vec![Arc::clone(&exact_ns)],
+            };
+            if wildcard_first {
+                pol.insert_wildcard("+.example.com", w_entry);
+                pol.insert_exact("example.com".to_string(), e_entry);
+            } else {
+                pol.insert_exact("example.com".to_string(), e_entry);
+                pol.insert_wildcard("+.example.com", w_entry);
+            }
+            pol.seal();
+
+            let root = pol.lookup("example.com").unwrap();
+            assert!(
+                Arc::ptr_eq(&root.nameservers[0], &exact_ns),
+                "exact must beat wildcard root (wildcard_first={wildcard_first})"
+            );
+            let sub = pol.lookup("sub.example.com").unwrap();
+            assert!(
+                Arc::ptr_eq(&sub.nameservers[0], &wildcard_ns),
+                "subdomain must match wildcard (wildcard_first={wildcard_first})"
+            );
+        }
+
+        // Duplicate exact insertion overwrites the earlier entry.
+        let mut pol = NameserverPolicy::new();
+        pol.insert_exact(
+            "dup.example".to_string(),
+            PolicyEntry {
+                nameservers: vec![Arc::clone(&exact_ns)],
+            },
+        );
+        pol.insert_exact(
+            "dup.example".to_string(),
+            PolicyEntry {
+                nameservers: vec![Arc::clone(&override_ns)],
+            },
+        );
+        pol.seal();
+        let dup = pol.lookup("dup.example").unwrap();
+        assert!(Arc::ptr_eq(&dup.nameservers[0], &override_ns));
+    }
+
+    #[test]
+    fn nameserver_policy_nested_wildcards_prefer_more_specific_after_seal() {
+        let broad_ns = Arc::new(DnsClient::udp("127.0.0.1:5353".parse().unwrap()));
+        let specific_ns = Arc::new(DnsClient::udp("127.0.0.1:5354".parse().unwrap()));
+
+        let mut pol = NameserverPolicy::new();
+        pol.insert_wildcard(
+            "+.com",
+            PolicyEntry {
+                nameservers: vec![Arc::clone(&broad_ns)],
+            },
+        );
+        pol.insert_wildcard(
+            "+.example.com",
+            PolicyEntry {
+                nameservers: vec![Arc::clone(&specific_ns)],
+            },
+        );
+        pol.seal();
+
+        assert!(Arc::ptr_eq(
+            &pol.lookup("example.com").unwrap().nameservers[0],
+            &specific_ns
+        ));
+        assert!(Arc::ptr_eq(
+            &pol.lookup("sub.example.com").unwrap().nameservers[0],
+            &specific_ns
+        ));
+        assert!(Arc::ptr_eq(
+            &pol.lookup("other.com").unwrap().nameservers[0],
+            &broad_ns
+        ));
+    }
+
+    #[test]
+    fn nameserver_policy_deduplicates_wildcard_entries_without_exact_map_bloat() {
+        let shared_ns = Arc::new(DnsClient::udp("127.0.0.1:5353".parse().unwrap()));
+        let mut pol = NameserverPolicy::new();
+        let id = pol.add_entry(PolicyEntry {
+            nameservers: vec![Arc::clone(&shared_ns)],
+        });
+        for i in 0..1000 {
+            pol.insert_wildcard_id(&format!("+.d{i}.example.test"), id);
+        }
+        pol.seal();
+
+        assert_eq!(pol.entries.len(), 1);
+        assert!(pol.exact.is_empty());
+
+        for domain in [
+            "d0.example.test",
+            "d999.example.test",
+            "sub.d500.example.test",
+        ] {
+            let hit = pol
+                .lookup(domain)
+                .unwrap_or_else(|| panic!("missing policy match for {domain}"));
+            assert!(Arc::ptr_eq(&hit.nameservers[0], &shared_ns));
+        }
     }
 }

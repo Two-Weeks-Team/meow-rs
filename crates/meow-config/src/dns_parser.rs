@@ -315,6 +315,12 @@ fn parse_nameserver_urls(servers: &[String]) -> Result<Vec<NameServerUrl>, anyho
     parse_nameserver_entries(servers).map(|v| v.into_iter().map(|e| e.url).collect())
 }
 
+fn strip_prefix_ignore_ascii_case<'a>(s: &'a str, prefix: &str) -> Option<&'a str> {
+    let head = s.get(..prefix.len())?;
+    head.eq_ignore_ascii_case(prefix)
+        .then(|| &s[prefix.len()..])
+}
+
 /// Build a `NameserverPolicy` from the raw YAML map.
 ///
 /// `geosite:` patterns are compiled into matchers when a geosite DB is loaded.
@@ -331,31 +337,100 @@ async fn build_nameserver_policy(
     let mut policy = NameserverPolicy::new();
     let mut warned_unsupported_prefix = false;
     let mut warned_missing_geosite = false;
+    let mut lower_buf = String::new();
 
     for (key, value) in map {
-        let mut patterns = Vec::new();
-        for expanded_key in expand_policy_keys(key) {
-            let key_lower = expanded_key.to_ascii_lowercase();
-            if let Some(expression) = expanded_key.strip_prefix("regexp:") {
+        let trimmed = key.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+
+        // Regex and keyword expressions may contain commas; never split them.
+        if let Some(expression) = trimmed.strip_prefix("regexp:") {
+            let regex = regex::Regex::new(expression).map_err(|e| {
+                anyhow::anyhow!("invalid nameserver-policy regex '{expression}': {e}")
+            })?;
+            let resolvers =
+                build_policy_resolvers(key, value, bootstrap_clients, proxy_registry).await?;
+            let entry_id = policy.add_entry(PolicyEntry {
+                nameservers: resolvers,
+            });
+            policy.insert_matcher_id(Arc::new(move |domain| regex.is_match(domain)), entry_id);
+            continue;
+        }
+        if let Some(keyword) = trimmed.strip_prefix("keyword:") {
+            if keyword.is_empty() {
+                anyhow::bail!("empty nameserver-policy keyword");
+            }
+            let resolvers =
+                build_policy_resolvers(key, value, bootstrap_clients, proxy_registry).await?;
+            let entry_id = policy.add_entry(PolicyEntry {
+                nameservers: resolvers,
+            });
+            let keyword = keyword.to_string();
+            policy.insert_matcher_id(Arc::new(move |domain| domain.contains(&keyword)), entry_id);
+            continue;
+        }
+        if let Some(rest) = strip_prefix_ignore_ascii_case(trimmed, "geosite:") {
+            if !rest.split(',').any(|part| !part.trim().is_empty()) {
+                continue;
+            }
+            let Some(db) = geosite else {
+                if !warned_missing_geosite {
+                    warn!(
+                        "nameserver-policy: geosite: patterns require a loaded geosite DB; \
+                        skipping geosite policy entries"
+                    );
+                    warned_missing_geosite = true;
+                }
+                continue;
+            };
+            let resolvers =
+                build_policy_resolvers(key, value, bootstrap_clients, proxy_registry).await?;
+            let entry_id = policy.add_entry(PolicyEntry {
+                nameservers: resolvers,
+            });
+            for part in rest.split(',').map(str::trim).filter(|p| !p.is_empty()) {
+                let category = part.to_ascii_lowercase();
+                let db = Arc::clone(db);
+                policy.insert_matcher_id(
+                    Arc::new(move |domain| db.lookup(&category, domain)),
+                    entry_id,
+                );
+            }
+            continue;
+        }
+        if let Some(rest) = strip_prefix_ignore_ascii_case(trimmed, "rule-set:") {
+            if rest.split(',').any(|part| !part.trim().is_empty()) && !warned_unsupported_prefix {
+                warn!(
+                    "nameserver-policy: unsupported prefixed patterns such as 'rule-set:' \
+                    will be skipped"
+                );
+                warned_unsupported_prefix = true;
+            }
+            continue;
+        }
+
+        // Stream comma-separated keys without intermediate Vec<String> allocations.
+        let mut has_domain_pattern = false;
+        let mut matchers: Vec<NameserverPolicyMatcher> = Vec::new();
+        for part in trimmed.split(',').map(str::trim).filter(|p| !p.is_empty()) {
+            if let Some(expression) = part.strip_prefix("regexp:") {
                 let regex = regex::Regex::new(expression).map_err(|e| {
                     anyhow::anyhow!("invalid nameserver-policy regex '{expression}': {e}")
                 })?;
-                patterns.push(PolicyPattern::Matcher(Arc::new(move |domain| {
-                    regex.is_match(domain)
-                })));
+                matchers.push(Arc::new(move |domain| regex.is_match(domain)));
                 continue;
             }
-            if let Some(keyword) = expanded_key.strip_prefix("keyword:") {
+            if let Some(keyword) = part.strip_prefix("keyword:") {
                 if keyword.is_empty() {
                     anyhow::bail!("empty nameserver-policy keyword");
                 }
                 let keyword = keyword.to_string();
-                patterns.push(PolicyPattern::Matcher(Arc::new(move |domain| {
-                    domain.contains(&keyword)
-                })));
+                matchers.push(Arc::new(move |domain| domain.contains(&keyword)));
                 continue;
             }
-            if let Some(category) = key_lower.strip_prefix("geosite:") {
+            if let Some(category) = strip_prefix_ignore_ascii_case(part, "geosite:") {
                 let category = category.trim();
                 if category.is_empty() {
                     continue;
@@ -370,15 +445,12 @@ async fn build_nameserver_policy(
                     }
                     continue;
                 };
-                let category = category.to_string();
+                let category = category.to_ascii_lowercase();
                 let db = Arc::clone(db);
-                patterns.push(PolicyPattern::Matcher(Arc::new(move |domain| {
-                    db.lookup(&category, domain)
-                })));
+                matchers.push(Arc::new(move |domain| db.lookup(&category, domain)));
                 continue;
             }
-
-            if key_lower.starts_with("rule-set:") || key_lower.contains(':') {
+            if strip_prefix_ignore_ascii_case(part, "rule-set:").is_some() || part.contains(':') {
                 if !warned_unsupported_prefix {
                     warn!(
                         "nameserver-policy: unsupported prefixed patterns such as 'rule-set:' \
@@ -388,70 +460,40 @@ async fn build_nameserver_policy(
                 }
                 continue;
             }
-
-            if key_lower.starts_with("+.") {
-                patterns.push(PolicyPattern::Wildcard(key_lower));
-            } else if !key_lower.is_empty() {
-                patterns.push(PolicyPattern::Exact(key_lower));
-            }
+            has_domain_pattern = true;
         }
 
-        if patterns.is_empty() {
+        if !has_domain_pattern && matchers.is_empty() {
             continue;
         }
 
         let resolvers =
             build_policy_resolvers(key, value, bootstrap_clients, proxy_registry).await?;
-
-        let entry = PolicyEntry {
+        let entry_id = policy.add_entry(PolicyEntry {
             nameservers: resolvers,
-        };
-        for pattern in patterns {
-            match pattern {
-                PolicyPattern::Exact(domain) => policy.insert_exact(domain, entry.clone()),
-                PolicyPattern::Wildcard(pattern) => policy.insert_wildcard(&pattern, entry.clone()),
-                PolicyPattern::Matcher(matcher) => policy.insert_matcher(matcher, entry.clone()),
+        });
+        for matcher in matchers {
+            policy.insert_matcher_id(matcher, entry_id);
+        }
+        if has_domain_pattern {
+            for part in trimmed.split(',').map(str::trim).filter(|p| !p.is_empty()) {
+                if part.contains(':') {
+                    continue;
+                }
+                lower_buf.clear();
+                lower_buf.push_str(part);
+                lower_buf.make_ascii_lowercase();
+                if lower_buf.starts_with("+.") {
+                    policy.insert_wildcard_id(&lower_buf, entry_id);
+                } else {
+                    policy.insert_exact_id(&lower_buf, entry_id);
+                }
             }
         }
     }
 
+    policy.seal();
     Ok(policy)
-}
-
-enum PolicyPattern {
-    Exact(String),
-    Wildcard(String),
-    Matcher(NameserverPolicyMatcher),
-}
-
-fn expand_policy_keys(key: &str) -> Vec<String> {
-    let key = key.trim();
-    // Regex quantifiers may contain commas; never split the expression.
-    if key.starts_with("regexp:") || key.starts_with("keyword:") {
-        return vec![key.to_string()];
-    }
-    let lower = key.to_ascii_lowercase();
-    if lower.starts_with("geosite:") {
-        return key["geosite:".len()..]
-            .split(',')
-            .map(str::trim)
-            .filter(|part| !part.is_empty())
-            .map(|part| format!("geosite:{part}"))
-            .collect();
-    }
-    if lower.starts_with("rule-set:") {
-        return key["rule-set:".len()..]
-            .split(',')
-            .map(str::trim)
-            .filter(|part| !part.is_empty())
-            .map(|part| format!("rule-set:{part}"))
-            .collect();
-    }
-    key.split(',')
-        .map(str::trim)
-        .filter(|part| !part.is_empty())
-        .map(ToString::to_string)
-        .collect()
 }
 
 fn build_policy_bootstrap_clients(
@@ -1371,6 +1413,44 @@ mod tests {
         assert!(build_nameserver_policy(&map, None, &[], &HashMap::new())
             .await
             .is_err());
+    }
+
+    #[tokio::test]
+    async fn policy_mixed_comma_list_shares_entry_and_exact_overrides_wildcard() {
+        let map = HashMap::from([
+            (
+                "Example.COM, +.Sub.Test, +.Other.Test".to_string(),
+                crate::raw::RawNspValue::One("192.0.2.1".to_string()),
+            ),
+            (
+                "sub.test".to_string(),
+                crate::raw::RawNspValue::One("192.0.2.2".to_string()),
+            ),
+        ]);
+        let policy = build_nameserver_policy(&map, None, &[], &HashMap::new())
+            .await
+            .unwrap();
+
+        let exact = policy.lookup("example.com").unwrap();
+        let other_root = policy.lookup("other.test").unwrap();
+        let other_sub = policy.lookup("www.other.test").unwrap();
+        let wild_sub = policy.lookup("a.sub.test").unwrap();
+        assert!(Arc::ptr_eq(
+            &exact.nameservers[0],
+            &other_root.nameservers[0]
+        ));
+        assert!(Arc::ptr_eq(
+            &exact.nameservers[0],
+            &other_sub.nameservers[0]
+        ));
+        assert!(Arc::ptr_eq(&exact.nameservers[0], &wild_sub.nameservers[0]));
+
+        // Exact key for `sub.test` must override the wildcard root `+.Sub.Test`.
+        let sub_root = policy.lookup("sub.test").unwrap();
+        assert!(!Arc::ptr_eq(
+            &sub_root.nameservers[0],
+            &exact.nameservers[0]
+        ));
     }
 
     #[tokio::test]
